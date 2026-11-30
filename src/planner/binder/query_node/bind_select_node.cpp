@@ -8,6 +8,7 @@
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/comparison_expression.hpp"
 #include "duckdb/parser/expression/conjunction_expression.hpp"
@@ -654,9 +655,17 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 			}
 			D_ASSERT(bound_expr->GetReturnType().id() != LogicalTypeId::INVALID);
 
+			bool contains_subquery = bound_expr->HasSubquery();
+			// Keep a second lookup key only after binding has established that the group can be repeated.
+			if (!contains_subquery && parsed_copy->GetExpressionClass() == ExpressionClass::CASE &&
+			    parsed_copy->Cast<CaseExpression>().CaseOperand() && !bound_expr->IsVolatile()) {
+				parsed_copy->Cast<CaseExpression>().ConvertToSearched();
+				bind_state.searched_case_groups.emplace(*parsed_copy, ProjectionIndex(i));
+				bind_state.unbound_groups.push_back(std::move(parsed_copy));
+			}
+
 			// the group and the first(x) aggregate below are separate expression trees, so we need our own
 			// copy - it must be made before pushing the collation, which can replace the expression
-			bool contains_subquery = bound_expr->HasSubquery();
 			unique_ptr<Expression> uncollated_expr = contains_subquery ? nullptr : bound_expr->Copy();
 
 			// push a potential collation, if necessary

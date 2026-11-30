@@ -27,6 +27,8 @@ struct SelectBindState {
 	vector<unique_ptr<ParsedExpression>> original_expressions;
 	vector<unique_ptr<ParsedExpression>> unbound_groups;
 	parsed_expression_map_t<ProjectionIndex> group_map;
+	//! Alternate spelling of repeatable simple CASE group keys. Exact keys always take precedence.
+	parsed_expression_map_t<ProjectionIndex> searched_case_groups;
 	identifier_map_t<ProjectionIndex> group_alias_map;
 	//! Whether any group is an expression other than a plain column reference
 	bool has_compound_groups = false;

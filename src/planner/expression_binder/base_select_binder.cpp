@@ -1,6 +1,7 @@
 #include "duckdb/planner/expression_binder/base_select_binder.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -16,6 +17,20 @@ namespace duckdb {
 
 BaseSelectBinder::BaseSelectBinder(Binder &binder, ClientContext &context, BoundSelectNode &node)
     : ExpressionBinder(binder, context), node(node) {
+}
+
+static bool IsRepeatableGroup(const BoundSelectNode &node, ProjectionIndex index) {
+	auto &groups = node.groups.group_expressions;
+	return index.IsValid() && index.GetIndex() < groups.size() && !groups[index]->HasSubquery() &&
+	       !groups[index]->IsVolatile();
+}
+
+unique_ptr<Expression> BaseSelectBinder::TryBindCasePredicate(ParsedExpression &predicate, idx_t depth) {
+	auto index = TryBindGroup(predicate);
+	if (!IsRepeatableGroup(node, index)) {
+		return nullptr;
+	}
+	return BindGroup(predicate, depth, index).expression;
 }
 
 BindResult BaseSelectBinder::BindExpression(unique_ptr<ParsedExpression> &expr_ptr, idx_t depth, bool root_expression) {
@@ -104,6 +119,23 @@ ProjectionIndex BaseSelectBinder::TryBindGroup(ParsedExpression &expr) {
 		D_ASSERT(!expr.Equals(map_entry.first.get()));
 	}
 #endif
+	if (!HasCompoundGroups() || expr.GetExpressionClass() != ExpressionClass::CASE) {
+		return ProjectionIndex();
+	}
+	if (expr.Cast<CaseExpression>().CaseOperand()) {
+		auto searched = expr.Copy();
+		searched->Cast<CaseExpression>().ConvertToSearched();
+		auto match = group_map.find(*searched);
+		if (match != group_map.end() && IsRepeatableGroup(node, match->second)) {
+			return match->second;
+		}
+	} else {
+		auto &searched_groups = node.bind_state.searched_case_groups;
+		auto match = searched_groups.find(expr);
+		if (match != searched_groups.end()) {
+			return match->second;
+		}
+	}
 	return ProjectionIndex();
 }
 
