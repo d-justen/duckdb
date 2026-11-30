@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
 
 		con.Rollback();
 
-		duckdb::BufferedFileWriter target(db.GetFileSystem(), target_location,
+		duckdb::BufferedFileWriter target(db.GetFileSystem(), con.context->GetContext(), target_location,
 		                                  duckdb::FileFlags::FILE_FLAGS_WRITE |
 		                                      duckdb::FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
 		target.WriteData(stream.GetData(), stream.GetPosition());
