@@ -301,6 +301,24 @@ class TestBenchmarkRunner(unittest.TestCase):
             "INCORRECT RESULT: Invalid Input Error: attempted to read past the end of the segment",
         )
 
+    def test_load_retries_do_not_replace_timings_or_hide_failures(self):
+        retry = "Load failed (attempt 1), retrying: HTTP Error: HTTP GET error\n"
+        output = "name\trun\ttiming\n" + retry + "query.benchmark\t1\t" + retry
+        for result, expected in (("0.014693", [0.014693]), ("ERROR", None)):
+            with self.subTest(result=result):
+                stderr = output + result + "\n"
+                if result == "ERROR":
+                    stderr += "HTTP Error: final attempt failed\n"
+                process = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=stderr)
+                with patch("scripts.regression.benchmark.subprocess.run", return_value=process):
+                    timings, error = BenchmarkRunner("benchmark_runner", "current").run("query.benchmark", 1)
+                self.assertEqual(timings, expected)
+                if expected is None:
+                    self.assertIn("reported ERROR for query.benchmark on run 1", error)
+                    self.assertIn("final attempt failed", error)
+                else:
+                    self.assertIsNone(error)
+
     def test_surfaces_error_diagnostic(self):
         completed_process = subprocess.CompletedProcess(
             args=[],

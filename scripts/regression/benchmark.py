@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -170,7 +171,11 @@ class BenchmarkRunner:
                 print(process.stderr, flush=True)
 
         timings = []
-        stderr_lines = process.stderr.splitlines()
+        # Load retries go to stderr alongside timing rows. Reinitialization may print the
+        # first retry between the run's tab-separated prefix and its eventual timing.
+        run_prefix = rf"{re.escape(benchmark)}\t[0-9]+\t"
+        load_retry = r"Load failed \(attempt [0-9]+\), retrying: [^\n]*\n"
+        stderr_lines = re.sub(rf"^({run_prefix})?{load_retry}", r"\1", process.stderr, flags=re.MULTILINE).splitlines()
         try:
             rows = csv.reader(stderr_lines, delimiter='\t')
             next(rows)
