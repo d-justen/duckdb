@@ -375,7 +375,10 @@ jobs:
       run: make unittest_relassert
 
     - name: Test Benchmark SQL
-      run: make test_benchmark_sql
+      run: |
+        python3 scripts/ci/stage_imdb_plan_cost.py "$RUNNER_TEMP/imdb_plan_cost"
+        python3 scripts/test_benchmark_sql_runner.py --shell build/relassert/duckdb \
+          --benchmark-dir "$RUNNER_TEMP/imdb_plan_cost" --benchmark-dir benchmark/tpch_plan_cost
 
  regression:
     if: ${{ contains(fromJson(needs.prepare.outputs.enabled_jobs), 'regression') }}

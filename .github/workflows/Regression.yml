@@ -394,7 +394,8 @@ jobs:
       - name: IMDB Plan Cost Regression Test
         if: success() || failure()
         run: |
-          python scripts/plan_cost_runner.py --old build/base/release/duckdb --new build/current/release/duckdb --dir=benchmark/imdb_plan_cost --extension=httpfs
+          python scripts/ci/stage_imdb_plan_cost.py "$RUNNER_TEMP/imdb_plan_cost"
+          python scripts/plan_cost_runner.py --old build/base/release/duckdb --new build/current/release/duckdb --dir="$RUNNER_TEMP/imdb_plan_cost" --extension=parquet
 
       - name: TPCH Plan Cost Regression Test
         if: success() || failure()
