@@ -52,6 +52,7 @@ protected:
 	bool MatchesGroup(ParsedExpression &expr) override;
 	bool MatchesGroupWithoutSubquery(ParsedExpression &expr) override;
 	bool HasCompoundGroups() override;
+	unique_ptr<Expression> TryBindCasePredicate(ParsedExpression &predicate, idx_t depth) override;
 	bool ClaimsAlias(ColumnRefExpression &colref) override;
 	BindResult BindGroup(ParsedExpression &expr, idx_t depth, ProjectionIndex group_index);
 
