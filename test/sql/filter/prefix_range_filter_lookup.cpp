@@ -8,6 +8,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -16,6 +17,9 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+
+#include <functional>
+#include <future>
 
 using namespace duckdb;
 
@@ -94,29 +98,35 @@ TEST_CASE("Prefix range bitmap folding preserves aligned runs across word bounda
 	}
 }
 
-TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted lossy level",
-          "[filter][prefix_range]") {
-	DuckDB db(nullptr);
-	Connection con(db);
-	auto &context = *con.context;
+static constexpr int64_t LOSSY_FOLD_DOMAIN_SIZE = 1048577;
+
+static unique_ptr<PrefixRangeFilter> CreateLossyFoldFixture(ClientContext &context) {
 	// The first candidate is large enough to exceed the buffer pool's cached accounting threshold.
-	constexpr int64_t DOMAIN_SIZE = 1048577;
 	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
-	filter->Initialize(context, 513, Value::BIGINT(0), Value::BIGINT(DOMAIN_SIZE - 1), DOMAIN_SIZE);
+	filter->Initialize(context, 513, Value::BIGINT(0), Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 1),
+	                   LOSSY_FOLD_DOMAIN_SIZE);
 	Vector keys(LogicalType::BIGINT, 513);
 	{
 		auto writer = FlatVector::Writer<int64_t>(keys, 513);
 		for (int64_t key = 0; key < 256; key++) {
 			writer.WriteValue(key == 1 ? 0 : key);
 		}
-		for (int64_t key = DOMAIN_SIZE - 257; key < DOMAIN_SIZE; key++) {
+		for (int64_t key = LOSSY_FOLD_DOMAIN_SIZE - 257; key < LOSSY_FOLD_DOMAIN_SIZE; key++) {
 			writer.WriteValue(key);
 		}
 	}
 	auto build = filter->InitializeBuildState(context);
 	filter->InsertKeys(keys, *build);
 	filter->MergeBuildState(std::move(build));
+	return filter;
+}
 
+TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted lossy level",
+          "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	auto filter = CreateLossyFoldFixture(context);
 	const auto original_size = filter->GetOwnedBitmapSize();
 	REQUIRE(filter->Compress(context, 0) == 0);
 
@@ -145,14 +155,75 @@ TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted 
 	REQUIRE(filter->IsExact());
 
 	REQUIRE(filter->Compress(context, original_size) > 0);
-	REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize((DOMAIN_SIZE - 1) >> 8));
+	REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize((LOSSY_FOLD_DOMAIN_SIZE - 1) >> 8));
 	REQUIRE_FALSE(filter->IsExact());
 	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(1)));
 	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(255)));
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(256)));
-	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE - 258)));
-	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE - 1)));
-	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 258)));
+	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 1)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE)));
+}
+
+struct PrefixRangeScratchHook : PrivateAllocatorData {
+	idx_t scratch_size = 0;
+	std::function<void()> on_scratch;
+
+	static data_ptr_t Allocate(PrivateAllocatorData *data, idx_t size) {
+		auto &hook = data->Cast<PrefixRangeScratchHook>();
+		if (size == hook.scratch_size && hook.on_scratch) {
+			auto callback = std::move(hook.on_scratch);
+			callback();
+		}
+		return Allocator::DefaultAllocate(data, size);
+	}
+};
+
+TEST_CASE("Prefix range bitmap folding leaves room for concurrent required blocks", "[filter][prefix_range]") {
+	DBConfig config;
+	auto hook_state = make_uniq<PrefixRangeScratchHook>();
+	auto &hook = *hook_state;
+	config.allocator = make_uniq<Allocator>(PrefixRangeScratchHook::Allocate, Allocator::DefaultFree,
+	                                        Allocator::DefaultReallocate, std::move(hook_state));
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	Connection other(db);
+	REQUIRE_NO_FAIL(con.Query("SET threads=1; SET async_threads=0; SET temp_directory='';"));
+	auto filter = CreateLossyFoldFixture(*con.context);
+	const auto original_size = filter->GetOwnedBitmapSize();
+	auto &manager = BufferManager::GetBufferManager(*con.context);
+	const auto previous_limit = manager.GetMaxMemory();
+	constexpr idx_t REQUIRED_BLOCKS = 5;
+	const auto required_size = REQUIRED_BLOCKS * manager.GetBlockAllocSize();
+	manager.SetMemoryLimit(manager.GetUsedMemory() + required_size);
+	REQUIRE(manager.GetMaxMemory() - manager.GetUsedMemory() == required_size);
+
+	std::future<void> required_blocks;
+	auto allocate_required_blocks = [&] {
+		required_blocks = std::async(std::launch::async, [&] {
+			auto &other_manager = BufferManager::GetBufferManager(*other.context);
+			vector<BufferHandle> pinned_blocks;
+			for (idx_t i = 0; i < REQUIRED_BLOCKS; i++) {
+				pinned_blocks.push_back(
+				    other_manager.Allocate(MemoryTag::IN_MEMORY_TABLE, other_manager.GetBlockSize(), false));
+			}
+		});
+		required_blocks.wait();
+	};
+	// If scratch is admitted, hold its charge until the other connection has tried to allocate its blocks.
+	hook.scratch_size = PrefixRangeFilter::ExactBitmapSize((LOSSY_FOLD_DOMAIN_SIZE - 1) >> 1);
+	hook.on_scratch = allocate_required_blocks;
+	const auto released_under_pressure = filter->Compress(*con.context, original_size);
+	hook.on_scratch = nullptr;
+	if (!required_blocks.valid()) {
+		allocate_required_blocks();
+	}
+	REQUIRE_NOTHROW(required_blocks.get());
+	REQUIRE(released_under_pressure == 0);
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size);
+
+	manager.SetMemoryLimit(previous_limit);
+	REQUIRE(filter->Compress(*con.context, original_size) > 0);
 }
 
 TEST_CASE("Prefix range preflight bounds complete pairs and clips the tail", "[filter][prefix_range]") {

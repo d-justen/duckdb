@@ -45,7 +45,7 @@ struct BufferAllocatorData : PrivateAllocatorData {
 	StandardBufferManager &manager;
 
 	TempBufferPoolReservation Reserve(idx_t size);
-	TempBufferPoolReservation TryReserve(idx_t size);
+	TempBufferPoolReservation TryReserve(idx_t size, idx_t headroom);
 	void Release(idx_t size);
 	data_ptr_t Allocate(idx_t size);
 	void Free(data_ptr_t pointer, idx_t size);
@@ -827,10 +827,10 @@ TempBufferPoolReservation BufferAllocatorData::Reserve(idx_t size) {
 	                                  "failed to allocate data");
 }
 
-TempBufferPoolReservation BufferAllocatorData::TryReserve(idx_t size) {
+TempBufferPoolReservation BufferAllocatorData::TryReserve(idx_t size, idx_t headroom) {
 	auto &pool = manager.GetBufferPool();
 	TempBufferPoolReservation reservation(MemoryTag::ALLOCATOR, pool, 0);
-	if (pool.TryReserveMemory(MemoryTag::ALLOCATOR, size, 0)) {
+	if (pool.TryReserveMemory(MemoryTag::ALLOCATOR, size, headroom)) {
 		// Adopt the existing charge so allocation failure rolls it back.
 		reservation.size = size;
 	}
@@ -885,17 +885,17 @@ BufferAllocator::BufferAllocator(StandardBufferManager &manager)
 }
 
 HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
-	return AllocateHuge(size, true);
+	return AllocateHuge(size, optional_idx());
 }
 
-HugeAllocation BufferAllocator::TryAllocateHuge(idx_t size) {
-	return AllocateHuge(size, false);
+HugeAllocation BufferAllocator::TryAllocateHuge(idx_t size, idx_t headroom) {
+	return AllocateHuge(size, headroom);
 }
 
-HugeAllocation BufferAllocator::AllocateHuge(idx_t size, bool can_evict) {
+HugeAllocation BufferAllocator::AllocateHuge(idx_t size, optional_idx headroom) {
 	D_ASSERT(size > 0);
 	auto &data = GetPrivateData()->Cast<BufferAllocatorData>();
-	auto reservation = can_evict ? data.Reserve(size) : data.TryReserve(size);
+	auto reservation = headroom.IsValid() ? data.TryReserve(size, headroom.GetIndex()) : data.Reserve(size);
 	if (reservation.size == 0) {
 		return {};
 	}

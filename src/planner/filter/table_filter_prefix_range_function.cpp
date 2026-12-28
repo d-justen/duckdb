@@ -34,6 +34,7 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -274,6 +275,16 @@ public:
 			return 0;
 		}
 
+		auto &manager = BufferManager::GetBufferManager(context);
+		auto &scheduler = context.GetContext().GetTaskScheduler();
+		const auto workers = MaxValue<idx_t>(1, scheduler.NumberOfThreads() + scheduler.NumberOfAsyncThreads());
+		const auto block_size = manager.GetBlockAllocSize();
+		if (block_size > manager.GetMaxMemory() / workers / 2) {
+			return 0;
+		}
+		// Leave room for required buffers, including when several connections share a small worker pool.
+		const auto headroom = MaxValue<idx_t>(MIN_COMPRESSION_HEADROOM, block_size * workers * 2);
+		auto &allocator = manager.GetBufferAllocator();
 		auto coverage = initial_coverage;
 		while (word_count > 1 && !dense) {
 			const auto last_bit = UnsafeNumericCast<idx_t>(span >> shift);
@@ -282,7 +293,7 @@ public:
 			context.InterruptCheck();
 			HugeAllocation candidate;
 			try {
-				candidate = BufferAllocator::Get(context).TryAllocateHuge(BitmapAllocationSize(next_word_count));
+				candidate = allocator.TryAllocateHuge(BitmapAllocationSize(next_word_count), headroom);
 			} catch (const OutOfMemoryException &) {
 				break;
 			} catch (const std::bad_alloc &) {
@@ -585,6 +596,7 @@ private:
 	static constexpr idx_t DENSE_BATCH_SIZE = 64;
 	static constexpr idx_t LOSSY_COMPRESSION_MIN_BYTES = 16ULL * 1024;
 	static constexpr idx_t PREFLIGHT_WORDS_PER_BLOCK = 256;
+	static constexpr idx_t MIN_COMPRESSION_HEADROOM = 2ULL << 20;
 	static constexpr idx_t FPR_DENOMINATOR = 1000;
 	static constexpr idx_t COVERAGE_GROWTH_SHIFT = 4;
 	static constexpr idx_t WORD_SHIFT = 6;
