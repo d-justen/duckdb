@@ -224,6 +224,8 @@ class BufferAllocator : public Allocator {
 public:
 	//! Allocate with a huge-page hint, retaining the matching release path.
 	DUCKDB_API HugeAllocation AllocateHuge(idx_t size);
+	//! Return an empty allocation if the buffer pool cannot admit it without eviction.
+	DUCKDB_API HugeAllocation TryAllocateHuge(idx_t size);
 	DUCKDB_API static BufferAllocator &Get(ClientContext &context);
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);
@@ -231,6 +233,7 @@ public:
 
 private:
 	explicit BufferAllocator(StandardBufferManager &manager);
+	HugeAllocation AllocateHuge(idx_t size, bool can_evict);
 };
 
 } // namespace duckdb

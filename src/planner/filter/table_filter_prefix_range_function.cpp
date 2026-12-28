@@ -140,7 +140,6 @@ public:
 		span = UnsafeNumericCast<U>(domain_size - 1);
 		shift = 0;
 		exact = true;
-		sparse_lookup = false;
 		word_count = ((domain_size - 1) >> WORD_SHIFT) + 1;
 		D_ASSERT(word_count <= words.size());
 		bitmap = words.data();
@@ -170,7 +169,6 @@ public:
 		// Only mark initialized as true when local bitmaps are merged.
 		initialized = false;
 		dense = false;
-		sparse_lookup = false;
 	}
 
 	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context) const {
@@ -284,10 +282,13 @@ public:
 			context.InterruptCheck();
 			HugeAllocation candidate;
 			try {
-				candidate = BufferAllocator::Get(context).AllocateHuge(BitmapAllocationSize(next_word_count));
+				candidate = BufferAllocator::Get(context).TryAllocateHuge(BitmapAllocationSize(next_word_count));
 			} catch (const OutOfMemoryException &) {
 				break;
 			} catch (const std::bad_alloc &) {
+				break;
+			}
+			if (!candidate.IsSet()) {
 				break;
 			}
 			auto words = BitmapWords(candidate, next_word_count);
@@ -305,7 +306,6 @@ public:
 			shift = next_shift;
 			word_count = next_word_count;
 			dense = occupied == next_last_bit + 1;
-			sparse_lookup = occupied <= (next_last_bit + 1) / SPARSE_OCCUPANCY_DENOMINATOR;
 			buf_ = std::move(candidate);
 			owned_bitmap = words.data();
 			bitmap = owned_bitmap;
@@ -371,35 +371,8 @@ public:
 	}
 
 	template <bool HAS_SELECTION, typename T, typename CONVERTER>
-	idx_t LookupBitmap(const VectorIterator<T> &key_entries, const SelectionVector &sel, SelectionVector &result_sel,
+	idx_t LookupBitmap(const VectorIterator<T> &keys, const SelectionVector &sel, SelectionVector &result_sel,
 	                   idx_t count) const {
-		if (!sparse_lookup) {
-			return LookupBitmapBranchless<HAS_SELECTION, T, CONVERTER>(key_entries, sel, result_sel, count);
-		}
-		idx_t found_count = 0;
-		const bool check_null = key_entries.CanHaveNull();
-		for (idx_t i = 0; i < count; i++) {
-			const auto key_entry = key_entries[HAS_SELECTION ? sel.get_index_unsafe(i) : i];
-			if (check_null && !key_entry.IsValid()) {
-				continue;
-			}
-			const U comparable = CONVERTER::Convert(key_entry.GetValueUnsafe());
-			const U y = comparable - min;
-			if (y > span) {
-				continue;
-			}
-			const U bit_idx = y >> shift;
-			const uint32_t word_idx = bit_idx >> WORD_SHIFT;
-			if ((bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL) {
-				result_sel.set_index(found_count++, i);
-			}
-		}
-		return found_count;
-	}
-
-	template <bool HAS_SELECTION, typename T, typename CONVERTER>
-	idx_t LookupBitmapBranchless(const VectorIterator<T> &keys, const SelectionVector &sel, SelectionVector &result_sel,
-	                             idx_t count) const {
 		idx_t found_count = 0;
 		for (idx_t i = 0; i < count; i++) {
 			const auto entry = keys[HAS_SELECTION ? sel.get_index_unsafe(i) : i];
@@ -614,7 +587,6 @@ private:
 	static constexpr idx_t PREFLIGHT_WORDS_PER_BLOCK = 256;
 	static constexpr idx_t FPR_DENOMINATOR = 1000;
 	static constexpr idx_t COVERAGE_GROWTH_SHIFT = 4;
-	static constexpr idx_t SPARSE_OCCUPANCY_DENOMINATOR = 8;
 	static constexpr idx_t WORD_SHIFT = 6;
 	static constexpr idx_t WORD_MASK = 63;
 
@@ -622,8 +594,6 @@ private:
 	//! All buckets within span are set, excluding padding bits in the final word.
 	bool dense = false;
 	bool exact = false;
-	//! Branch on hits only after folding down to a sparsely occupied bitmap.
-	bool sparse_lookup = false;
 	U min;
 	U span;
 	idx_t shift;

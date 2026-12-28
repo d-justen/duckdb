@@ -3,6 +3,7 @@
 #include "test_helpers.hpp"
 
 #include "duckdb/common/array.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -10,6 +11,8 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/storage/buffer/block_handle.hpp"
+#include "duckdb/storage/buffer/buffer_handle.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -91,7 +94,8 @@ TEST_CASE("Prefix range bitmap folding preserves aligned runs across word bounda
 	}
 }
 
-TEST_CASE("Prefix range bitmap folding keeps the last accepted lossy level", "[filter][prefix_range]") {
+TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted lossy level",
+          "[filter][prefix_range]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	auto &context = *con.context;
@@ -117,9 +121,23 @@ TEST_CASE("Prefix range bitmap folding keeps the last accepted lossy level", "[f
 	REQUIRE(filter->Compress(context, 0) == 0);
 
 	auto &manager = BufferManager::GetBufferManager(context);
+	const auto spill_marker = TestCreatePath("prefix_range_spill_marker");
+	{
+		auto file = TestLocalFileSystem().OpenFile(spill_marker,
+		                                           FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW);
+	}
+	manager.SetTemporaryDirectory(TestJoinPath(spill_marker, "spill"));
+	// This unpinned block must be spilled if the allocator tries to evict it.
+	auto pinned = manager.Allocate(MemoryTag::IN_MEMORY_TABLE, manager.GetBlockSize(), false);
+	auto spill_block = pinned.GetBlockHandle();
+	pinned.Destroy();
+
 	const auto previous_limit = manager.GetMaxMemory();
 	manager.SetMemoryLimit(manager.GetUsedMemory());
+	const auto used = manager.GetUsedMemory();
 	const auto released_under_pressure = filter->Compress(context, original_size);
+	REQUIRE(manager.GetUsedMemory() == used);
+	REQUIRE_FALSE(spill_block->GetMemory().IsUnloaded());
 	manager.SetMemoryLimit(previous_limit);
 	REQUIRE(released_under_pressure == 0);
 	REQUIRE(filter->GetOwnedBitmapSize() == original_size);
