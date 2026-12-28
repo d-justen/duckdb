@@ -137,6 +137,65 @@ TEST_CASE("Prefix range bitmap folding keeps the last accepted lossy level", "[f
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE)));
 }
 
+TEST_CASE("Prefix range preflight bounds complete pairs and clips the tail", "[filter][prefix_range]") {
+	const int64_t width = GENERATE(1, 2);
+	const bool accepted = GENERATE(false, true);
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	constexpr int64_t LAST_BUCKET = 1 << 20;
+	const auto max = LAST_BUCKET * width;
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+	filter->Initialize(context, 33, Value::BIGINT(0), Value::BIGINT(max), LAST_BUCKET + 1);
+	Vector build_keys(LogicalType::BIGINT, 33);
+	{
+		auto writer = FlatVector::Writer<int64_t>(build_keys, 33);
+		for (int64_t key = 0; key < 31; key++) {
+			writer.WriteValue((!accepted && key == 1 ? 64 : key) * width);
+		}
+		writer.WriteValue(100 * width);
+		writer.WriteValue(max);
+	}
+	auto build = filter->InitializeBuildState(context);
+	filter->InsertKeys(build_keys, *build);
+	filter->MergeBuildState(std::move(build));
+	const auto original_size = filter->GetOwnedBitmapSize();
+	const auto released = filter->Compress(context, original_size);
+	REQUIRE((released > 0) == accepted);
+	if (accepted) {
+		// The two complete pairs consume the growth budget. The tail adds no coverage.
+		REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize(LAST_BUCKET >> 1));
+	}
+
+	constexpr idx_t PROBE_COUNT = 8;
+	Vector probes(LogicalType::BIGINT, PROBE_COUNT);
+	{
+		auto writer = FlatVector::Writer<int64_t>(probes, PROBE_COUNT);
+		writer.WriteValue(31 * width);
+		writer.WriteValue(0);
+		writer.WriteValue(101 * width);
+		writer.WriteValue(-1);
+		writer.WriteValue(100 * width);
+		writer.WriteValue(max);
+		writer.WriteValue(max + 1);
+		writer.WriteNull();
+	}
+	SelectionVector matches(PROBE_COUNT);
+	const vector<idx_t> expected = accepted ? vector<idx_t> {0, 1, 2, 4, 5} : vector<idx_t> {1, 4, 5};
+	REQUIRE(filter->LookupKeys(probes, matches, PROBE_COUNT) == expected.size());
+	for (idx_t i = 0; i < expected.size(); i++) {
+		REQUIRE(matches.get_index(i) == expected[i]);
+	}
+	SelectionVector reverse(PROBE_COUNT);
+	for (idx_t i = 0; i < PROBE_COUNT; i++) {
+		reverse.set_index(i, PROBE_COUNT - 1 - i);
+	}
+	REQUIRE(filter->LookupKeys(probes, reverse, matches, PROBE_COUNT) == expected.size());
+	for (idx_t i = 0; i < expected.size(); i++) {
+		REQUIRE(reverse.get_index(matches.get_index(i)) == expected[expected.size() - 1 - i]);
+	}
+}
+
 TEST_CASE("Prefix range bitmap folding handles an initially shifted unsigned domain", "[filter][prefix_range]") {
 	DuckDB db(nullptr);
 	Connection con(db);

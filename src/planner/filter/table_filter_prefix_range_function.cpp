@@ -140,6 +140,7 @@ public:
 		span = UnsafeNumericCast<U>(domain_size - 1);
 		shift = 0;
 		exact = true;
+		sparse_lookup = false;
 		word_count = ((domain_size - 1) >> WORD_SHIFT) + 1;
 		D_ASSERT(word_count <= words.size());
 		bitmap = words.data();
@@ -147,10 +148,11 @@ public:
 		initialized = true;
 	}
 
-	void Initialize(ClientContext &context, U min_p, U span_p, idx_t max_bits) {
+	void Initialize(U min_p, U span_p, idx_t max_bits, idx_t number_of_rows) {
 		min = min_p;
 		span = span_p;
 		shift = 0;
+		build_row_count = number_of_rows;
 
 		while ((span >> shift) >= max_bits) {
 			shift++;
@@ -168,6 +170,7 @@ public:
 		// Only mark initialized as true when local bitmaps are merged.
 		initialized = false;
 		dense = false;
+		sparse_lookup = false;
 	}
 
 	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context) const {
@@ -232,24 +235,39 @@ public:
 
 		const auto original_size = buf_.GetSize();
 		const auto initial_last_bit = UnsafeNumericCast<idx_t>(span >> shift);
-		const auto tail = bitmap[word_count - 1] & LastWordMask();
-		idx_t positives = PrefixRangePopCount(tail);
-		idx_t paired_buckets = PrefixRangePopCount(PairPrefixRangeBuckets(tail));
-		for (idx_t i = 0; i + 1 < word_count; i++) {
-			const auto word = bitmap[i];
-			positives += PrefixRangePopCount(word);
-			paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(word));
+		const auto domain = uhugeint_t(span) + 1;
+		// At most one bucket per build row was occupied, and at most the domain can be negative.
+		const auto domain_bucket_limit = ((domain >> shift) / FPR_DENOMINATOR).lower;
+		const auto added_bucket_limit = word_count * sizeof(uint64_t) <= LOSSY_COMPRESSION_MIN_BYTES
+		                                    ? 0
+		                                    : MinValue(domain_bucket_limit, build_row_count >> COVERAGE_GROWTH_SHIFT);
+		const auto complete_words = word_count - 1;
+		idx_t positives = 0;
+		idx_t paired_buckets = 0;
+		for (idx_t begin = 0; begin < complete_words; begin += PREFLIGHT_WORDS_PER_BLOCK) {
+			const auto end = MinValue(begin + PREFLIGHT_WORDS_PER_BLOCK, complete_words);
+			for (idx_t i = begin; i < end; i++) {
+				const auto word = bitmap[i];
+				positives += PrefixRangePopCount(word);
+				paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(word));
+			}
+			// Count only complete pairs to lower-bound the extra coverage before seeing the tail.
+			if (2 * paired_buckets - positives > added_bucket_limit) {
+				return 0;
+			}
 		}
+		const auto tail = bitmap[complete_words] & LastWordMask();
+		positives += PrefixRangePopCount(tail);
+		paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(tail));
 		if (positives == 0) {
 			return 0;
 		}
 
 		// Each occupied original bucket contains at least one distinct comparable value.
-		const auto domain = uhugeint_t(span) + 1;
 		const auto initial_coverage = CoveredValues(positives, shift, (tail >> (initial_last_bit & WORD_MASK)) != 0);
 		// Cap the modeled false-positive rate at 0.1% and cumulative coverage growth at 1/16.
-		const auto fpr_limit = uhugeint_t(positives) + (domain - positives) / 1000;
-		const auto coverage_limit = MinValue(fpr_limit, initial_coverage + (initial_coverage >> 4));
+		const auto fpr_limit = uhugeint_t(positives) + (domain - positives) / FPR_DENOMINATOR;
+		const auto coverage_limit = MinValue(fpr_limit, initial_coverage + (initial_coverage >> COVERAGE_GROWTH_SHIFT));
 		const auto last_pair_set = (tail >> (initial_last_bit & (WORD_MASK - 1))) != 0;
 		const auto first_coverage = CoveredValues(paired_buckets, shift + 1, last_pair_set);
 		// A rejected first fold needs no candidate allocation or packing.
@@ -287,6 +305,7 @@ public:
 			shift = next_shift;
 			word_count = next_word_count;
 			dense = occupied == next_last_bit + 1;
+			sparse_lookup = occupied <= (next_last_bit + 1) / SPARSE_OCCUPANCY_DENOMINATOR;
 			buf_ = std::move(candidate);
 			owned_bitmap = words.data();
 			bitmap = owned_bitmap;
@@ -354,6 +373,9 @@ public:
 	template <bool HAS_SELECTION, typename T, typename CONVERTER>
 	idx_t LookupBitmap(const VectorIterator<T> &key_entries, const SelectionVector &sel, SelectionVector &result_sel,
 	                   idx_t count) const {
+		if (!sparse_lookup) {
+			return LookupBitmapBranchless<HAS_SELECTION, T, CONVERTER>(key_entries, sel, result_sel, count);
+		}
 		idx_t found_count = 0;
 		const bool check_null = key_entries.CanHaveNull();
 		for (idx_t i = 0; i < count; i++) {
@@ -371,6 +393,27 @@ public:
 			if ((bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL) {
 				result_sel.set_index(found_count++, i);
 			}
+		}
+		return found_count;
+	}
+
+	template <bool HAS_SELECTION, typename T, typename CONVERTER>
+	idx_t LookupBitmapBranchless(const VectorIterator<T> &keys, const SelectionVector &sel, SelectionVector &result_sel,
+	                             idx_t count) const {
+		idx_t found_count = 0;
+		for (idx_t i = 0; i < count; i++) {
+			const auto entry = keys[HAS_SELECTION ? sel.get_index_unsafe(i) : i];
+			if (!entry.IsValid()) {
+				continue;
+			}
+			const U comparable = CONVERTER::Convert(entry.GetValue());
+			const U y = comparable - min;
+			const U bit_idx = y >> shift;
+			const uint8_t in_range = y <= span;
+			const uint32_t word_idx = (bit_idx >> WORD_SHIFT) & (0U - in_range);
+			const uint8_t bit = (bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL;
+			result_sel.set_index(found_count, i);
+			found_count += bit & in_range;
 		}
 		return found_count;
 	}
@@ -568,6 +611,10 @@ private:
 	static constexpr idx_t PREFETCH_MIN_COUNT = 128;
 	static constexpr idx_t DENSE_BATCH_SIZE = 64;
 	static constexpr idx_t LOSSY_COMPRESSION_MIN_BYTES = 16ULL * 1024;
+	static constexpr idx_t PREFLIGHT_WORDS_PER_BLOCK = 256;
+	static constexpr idx_t FPR_DENOMINATOR = 1000;
+	static constexpr idx_t COVERAGE_GROWTH_SHIFT = 4;
+	static constexpr idx_t SPARSE_OCCUPANCY_DENOMINATOR = 8;
 	static constexpr idx_t WORD_SHIFT = 6;
 	static constexpr idx_t WORD_MASK = 63;
 
@@ -575,10 +622,13 @@ private:
 	//! All buckets within span are set, excluding padding bits in the final word.
 	bool dense = false;
 	bool exact = false;
+	//! Branch on hits only after folding down to a sparsely occupied bitmap.
+	bool sparse_lookup = false;
 	U min;
 	U span;
 	idx_t shift;
 	idx_t word_count;
+	idx_t build_row_count = 0;
 	HugeAllocation buf_;
 	uint64_t *owned_bitmap = nullptr;
 	const uint64_t *bitmap = nullptr;
@@ -640,7 +690,7 @@ public:
 		D_ASSERT(number_of_rows > 0);
 		const auto min = NumericConverter<T>::Convert(min_val.GetValueUnsafe<T>());
 		const auto max = NumericConverter<T>::Convert(max_val.GetValueUnsafe<T>());
-		bitmap.Initialize(context, min, max - min, max_bits);
+		bitmap.Initialize(min, max - min, max_bits, number_of_rows);
 	}
 
 	unique_ptr<BuildState> InitializeBuildState(ClientContext &context) const override {
@@ -732,7 +782,7 @@ public:
 		const auto min = StringPrefixConverter::Convert(min_val.GetValueUnsafe<string_t>());
 		const auto max = StringPrefixConverter::Convert(max_val.GetValueUnsafe<string_t>());
 		D_ASSERT(min <= max);
-		bitmap.Initialize(context, min, max - min, max_bits);
+		bitmap.Initialize(min, max - min, max_bits, number_of_rows);
 	}
 
 	unique_ptr<BuildState> InitializeBuildState(ClientContext &context) const override {
