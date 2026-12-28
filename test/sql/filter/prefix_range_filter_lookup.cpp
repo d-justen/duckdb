@@ -10,6 +10,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 
@@ -26,10 +27,168 @@ TEST_CASE("Perfect hash scan filters retain the numeric membership words", "[fil
 	weak_ptr<HugeAllocation> owner = words;
 	auto filter = PrefixRangeFilter::FromMembershipBitmap(Value::INTEGER(-64), 65, std::move(words));
 	REQUIRE_FALSE(owner.expired());
+	REQUIRE(filter->IsExact());
+	REQUIRE(filter->GetOwnedBitmapSize() == 0);
+	REQUIRE(filter->Compress(*con.context, 1024) == 0);
 	REQUIRE(filter->LookupRange(Value::INTEGER(-64), Value::INTEGER(0)) == FilterPropagateResult::FILTER_ALWAYS_TRUE);
 	REQUIRE(filter->LookupRange(Value::INTEGER(1), Value::INTEGER(1)) == FilterPropagateResult::FILTER_ALWAYS_FALSE);
 	filter.reset();
 	REQUIRE(owner.expired());
+}
+
+static bool PrefixRangeContains(const PrefixRangeFilter &filter, const Value &key) {
+	Vector probe(key, count_t(1));
+	SelectionVector selection(1);
+	return filter.LookupKeys(probe, selection, 1) == 1;
+}
+
+TEST_CASE("Prefix range bitmap folding preserves aligned runs across word boundaries", "[filter][prefix_range]") {
+	const idx_t domain = GENERATE(63, 64, 65, 127, 128, 129, 193, 257);
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	constexpr int64_t MIN_KEY = -70;
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+	filter->Initialize(context, domain, Value::BIGINT(MIN_KEY), Value::BIGINT(MIN_KEY + int64_t(domain) - 1), domain);
+
+	vector<bool> occupied(domain);
+	for (idx_t lane = 0; lane < 2; lane++) {
+		Vector keys(LogicalType::BIGINT, domain);
+		{
+			auto writer = FlatVector::Writer<int64_t>(keys, domain);
+			for (idx_t i = 0; i < domain; i++) {
+				occupied[i] = (i / 4) % 3 != 1;
+				if (occupied[i] && i % 2 == lane) {
+					writer.WriteValue(MIN_KEY + int64_t(i));
+				} else {
+					writer.WriteNull();
+				}
+			}
+		}
+		auto build = filter->InitializeBuildState(context);
+		filter->InsertKeys(keys, *build);
+		filter->MergeBuildState(std::move(build));
+	}
+
+	const auto original_size = filter->GetOwnedBitmapSize();
+	const auto released = filter->Compress(context, original_size);
+	REQUIRE((released > 0) == (domain > 64));
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size - released);
+	REQUIRE(filter->IsExact());
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value(LogicalType::BIGINT)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(MIN_KEY - 1)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(MIN_KEY + int64_t(domain))));
+	for (idx_t lower = 0; lower < domain; lower++) {
+		const auto min = Value::BIGINT(MIN_KEY + int64_t(lower));
+		REQUIRE(PrefixRangeContains(*filter, min) == occupied[lower]);
+		bool matches = false;
+		for (idx_t upper = lower; upper < domain; upper++) {
+			matches |= occupied[upper];
+			const auto max = Value::BIGINT(MIN_KEY + int64_t(upper));
+			const auto result = filter->LookupRange(min, max);
+			REQUIRE((result != FilterPropagateResult::FILTER_ALWAYS_FALSE) == matches);
+		}
+	}
+}
+
+TEST_CASE("Prefix range bitmap folding keeps the last accepted lossy level", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	// The first candidate is large enough to exceed the buffer pool's cached accounting threshold.
+	constexpr int64_t DOMAIN_SIZE = 1048577;
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+	filter->Initialize(context, 513, Value::BIGINT(0), Value::BIGINT(DOMAIN_SIZE - 1), DOMAIN_SIZE);
+	Vector keys(LogicalType::BIGINT, 513);
+	{
+		auto writer = FlatVector::Writer<int64_t>(keys, 513);
+		for (int64_t key = 0; key < 256; key++) {
+			writer.WriteValue(key == 1 ? 0 : key);
+		}
+		for (int64_t key = DOMAIN_SIZE - 257; key < DOMAIN_SIZE; key++) {
+			writer.WriteValue(key);
+		}
+	}
+	auto build = filter->InitializeBuildState(context);
+	filter->InsertKeys(keys, *build);
+	filter->MergeBuildState(std::move(build));
+
+	const auto original_size = filter->GetOwnedBitmapSize();
+	REQUIRE(filter->Compress(context, 0) == 0);
+
+	auto &manager = BufferManager::GetBufferManager(context);
+	const auto previous_limit = manager.GetMaxMemory();
+	manager.SetMemoryLimit(manager.GetUsedMemory());
+	const auto released_under_pressure = filter->Compress(context, original_size);
+	manager.SetMemoryLimit(previous_limit);
+	REQUIRE(released_under_pressure == 0);
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size);
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(1)));
+	REQUIRE(filter->IsExact());
+
+	REQUIRE(filter->Compress(context, original_size) > 0);
+	REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize((DOMAIN_SIZE - 1) >> 8));
+	REQUIRE_FALSE(filter->IsExact());
+	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(1)));
+	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(255)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(256)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE - 258)));
+	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE - 1)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(DOMAIN_SIZE)));
+}
+
+TEST_CASE("Prefix range bitmap folding handles an initially shifted unsigned domain", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	constexpr auto maximum = NumericLimits<uint64_t>::Maximum();
+	constexpr uint64_t WIDTH = 1ULL << 51;
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::UBIGINT);
+	filter->Initialize(context, 4, Value::UBIGINT(0), Value::UBIGINT(maximum), 8192);
+	Vector keys(LogicalType::UBIGINT, 4);
+	{
+		auto writer = FlatVector::Writer<uint64_t>(keys, 4);
+		writer.WriteValue(0);
+		writer.WriteValue(WIDTH);
+		writer.WriteValue(maximum - WIDTH);
+		writer.WriteValue(maximum);
+	}
+	auto build = filter->InitializeBuildState(context);
+	filter->InsertKeys(keys, *build);
+	filter->MergeBuildState(std::move(build));
+	const auto original_size = filter->GetOwnedBitmapSize();
+	REQUIRE(filter->Compress(context, original_size) == 512);
+	REQUIRE_FALSE(filter->IsExact());
+	REQUIRE(PrefixRangeContains(*filter, Value::UBIGINT(WIDTH + 1)));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::UBIGINT(2 * WIDTH)));
+	REQUIRE(PrefixRangeContains(*filter, Value::UBIGINT(maximum)));
+}
+
+TEST_CASE("Prefix range bitmap folding retains string prefix semantics", "[filter][prefix_range]") {
+	if (!PrefixRangeFilter::SupportedType(LogicalType::VARCHAR)) {
+		return;
+	}
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::VARCHAR);
+	filter->Initialize(context, 4, Value("aaa!"), Value("aaaz"), 128);
+	Vector keys(LogicalType::VARCHAR, 4);
+	{
+		auto writer = FlatVector::Writer<string_t>(keys, 4);
+		writer.WriteValue(string_t("aaa!"));
+		writer.WriteValue(string_t("aaa\""));
+		writer.WriteValue(string_t("aaay"));
+		writer.WriteValue(string_t("aaaz"));
+	}
+	auto build = filter->InitializeBuildState(context);
+	filter->InsertKeys(keys, *build);
+	filter->MergeBuildState(std::move(build));
+	const auto original_size = filter->GetOwnedBitmapSize();
+	REQUIRE(filter->Compress(context, original_size) > 0);
+	REQUIRE_FALSE(filter->IsExact());
+	REQUIRE(PrefixRangeContains(*filter, Value("aaa!-suffix")));
+	REQUIRE_FALSE(PrefixRangeContains(*filter, Value("aaax")));
 }
 
 TEST_CASE("Prefix range membership collisions follow the configured representation", "[filter][prefix_range]") {

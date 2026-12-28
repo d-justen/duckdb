@@ -41,6 +41,8 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
 
+#include <new>
+
 namespace duckdb {
 
 static idx_t BitmapAllocationSize(idx_t word_count) {
@@ -61,12 +63,63 @@ idx_t PrefixRangeFilter::ExactBitmapSize(uhugeint_t span) {
 	return BitmapAllocationSize((span.lower >> 6) + 1);
 }
 
-static HugeAllocation AllocateBitmap(ClientContext &context, const idx_t word_count, uint64_t *&bitmap_begin) {
-	auto &allocator = BufferAllocator::Get(context);
-	auto buffer = allocator.AllocateHuge(BitmapAllocationSize(word_count));
-	bitmap_begin = reinterpret_cast<uint64_t *>((64ULL + reinterpret_cast<uint64_t>(buffer.get())) & ~63ULL);
-	std::fill_n(bitmap_begin, word_count, 0);
-	return buffer;
+static array_ptr<uint64_t> BitmapWords(HugeAllocation &buffer, idx_t word_count) {
+	const auto aligned = (64ULL + reinterpret_cast<uint64_t>(buffer.get())) & ~63ULL;
+	return {reinterpret_cast<uint64_t *>(aligned), word_count};
+}
+
+static idx_t PrefixRangePopCount(uint64_t word) {
+#if defined(__GNUC__) || defined(__clang__)
+	return static_cast<idx_t>(__builtin_popcountll(word));
+#else
+	word -= (word >> 1) & 0x5555555555555555ULL;
+	word = (word & 0x3333333333333333ULL) + ((word >> 2) & 0x3333333333333333ULL);
+	word = (word + (word >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+	return (word * 0x0101010101010101ULL) >> 56;
+#endif
+}
+
+static uint64_t PairPrefixRangeBuckets(uint64_t word) {
+	return (word | (word >> 1)) & 0x5555555555555555ULL;
+}
+
+//! Pack the pairwise OR results into the lower half of the word.
+static uint64_t FoldPrefixRangeWord(uint64_t word) {
+	word = PairPrefixRangeBuckets(word);
+	word = (word | (word >> 1)) & 0x3333333333333333ULL;
+	word = (word | (word >> 2)) & 0x0F0F0F0F0F0F0F0FULL;
+	word = (word | (word >> 4)) & 0x00FF00FF00FF00FFULL;
+	word = (word | (word >> 8)) & 0x0000FFFF0000FFFFULL;
+	return (word | (word >> 16)) & 0x00000000FFFFFFFFULL;
+}
+
+static uint64_t PrefixRangeLastWordMask(idx_t last_bit) {
+	return ~uint64_t(0) >> (63 - (last_bit & 63));
+}
+
+static idx_t FoldPrefixRangeWords(unsafe_array_ptr<const uint64_t> source, idx_t source_last_bit,
+                                  unsafe_array_ptr<uint64_t> target) {
+	D_ASSERT(source.size() == (source_last_bit >> 6) + 1);
+	D_ASSERT(target.size() == (source.size() + 1) / 2);
+	idx_t occupied = 0;
+	for (idx_t i = 0; i + 1 < target.size(); i++) {
+		const auto low = source[2 * i];
+		const auto high = source[2 * i + 1];
+		if ((low | high) == 0) {
+			target[i] = 0;
+			continue;
+		}
+		const auto word = FoldPrefixRangeWord(low) | (FoldPrefixRangeWord(high) << 32);
+		target[i] = word;
+		occupied += PrefixRangePopCount(word);
+	}
+	auto last_word = FoldPrefixRangeWord(source[source.size() - 1] & PrefixRangeLastWordMask(source_last_bit));
+	if (source.size() % 2 == 0) {
+		last_word = FoldPrefixRangeWord(source[source.size() - 2]) | (last_word << 32);
+	}
+	last_word &= PrefixRangeLastWordMask(source_last_bit >> 1);
+	target[target.size() - 1] = last_word;
+	return occupied + PrefixRangePopCount(last_word);
 }
 
 struct PrefixRangeBitmapBuildState : public PrefixRangeFilter::BuildState {
@@ -86,6 +139,7 @@ public:
 		min = min_p;
 		span = UnsafeNumericCast<U>(domain_size - 1);
 		shift = 0;
+		exact = true;
 		word_count = ((domain_size - 1) >> WORD_SHIFT) + 1;
 		D_ASSERT(word_count <= words.size());
 		bitmap = words.data();
@@ -104,6 +158,7 @@ public:
 
 		// The join uses this bound to decide whether a bitmap hit proves membership.
 		D_ASSERT((shift == 0) == (span < max_bits));
+		exact = shift == 0;
 		word_count = (UnsafeNumericCast<idx_t>(span >> shift) >> WORD_SHIFT) + 1;
 
 		buf_.Reset();
@@ -117,9 +172,10 @@ public:
 
 	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context) const {
 		D_ASSERT(word_count > 0);
-		uint64_t *state_bitmap;
-		auto state_data = AllocateBitmap(context, word_count, state_bitmap);
-		return make_uniq<PrefixRangeBitmapBuildState>(std::move(state_data), state_bitmap);
+		auto state_data = BufferAllocator::Get(context).AllocateHuge(BitmapAllocationSize(word_count));
+		auto words = BitmapWords(state_data, word_count);
+		std::fill_n(words.data(), word_count, 0);
+		return make_uniq<PrefixRangeBitmapBuildState>(std::move(state_data), words.data());
 	}
 
 	template <bool PARALLEL>
@@ -169,6 +225,83 @@ public:
 		return BitmapAllocationSize(word_count);
 	}
 
+	idx_t Compress(ClientContext &context, idx_t scratch_budget) {
+		if (!buf_.IsSet() || dense || word_count <= 1 || BitmapAllocationSize((word_count + 1) / 2) > scratch_budget) {
+			return 0;
+		}
+
+		const auto original_size = buf_.GetSize();
+		const auto initial_last_bit = UnsafeNumericCast<idx_t>(span >> shift);
+		const auto tail = bitmap[word_count - 1] & LastWordMask();
+		idx_t positives = PrefixRangePopCount(tail);
+		idx_t paired_buckets = PrefixRangePopCount(PairPrefixRangeBuckets(tail));
+		for (idx_t i = 0; i + 1 < word_count; i++) {
+			const auto word = bitmap[i];
+			positives += PrefixRangePopCount(word);
+			paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(word));
+		}
+		if (positives == 0) {
+			return 0;
+		}
+
+		// Each occupied original bucket contains at least one distinct comparable value.
+		const auto domain = uhugeint_t(span) + 1;
+		const auto initial_coverage = CoveredValues(positives, shift, (tail >> (initial_last_bit & WORD_MASK)) != 0);
+		// Cap the modeled false-positive rate at 0.1% and cumulative coverage growth at 1/16.
+		const auto fpr_limit = uhugeint_t(positives) + (domain - positives) / 1000;
+		const auto coverage_limit = MinValue(fpr_limit, initial_coverage + (initial_coverage >> 4));
+		const auto last_pair_set = (tail >> (initial_last_bit & (WORD_MASK - 1))) != 0;
+		const auto first_coverage = CoveredValues(paired_buckets, shift + 1, last_pair_set);
+		// A rejected first fold needs no candidate allocation or packing.
+		if (first_coverage > coverage_limit ||
+		    (first_coverage > initial_coverage && word_count * sizeof(uint64_t) <= LOSSY_COMPRESSION_MIN_BYTES)) {
+			return 0;
+		}
+
+		auto coverage = initial_coverage;
+		while (word_count > 1 && !dense) {
+			const auto last_bit = UnsafeNumericCast<idx_t>(span >> shift);
+			const auto next_last_bit = last_bit >> 1;
+			const auto next_word_count = (next_last_bit >> WORD_SHIFT) + 1;
+			context.InterruptCheck();
+			HugeAllocation candidate;
+			try {
+				candidate = BufferAllocator::Get(context).AllocateHuge(BitmapAllocationSize(next_word_count));
+			} catch (const OutOfMemoryException &) {
+				break;
+			} catch (const std::bad_alloc &) {
+				break;
+			}
+			auto words = BitmapWords(candidate, next_word_count);
+			const auto occupied = FoldPrefixRangeWords({bitmap, word_count}, last_bit, {words.data(), words.size()});
+			const auto next_shift = shift + 1;
+			const auto last_set = (words[next_word_count - 1] >> (next_last_bit & WORD_MASK)) & 1;
+			const auto next_coverage = CoveredValues(occupied, next_shift, last_set != 0);
+			if (next_coverage > coverage_limit ||
+			    (next_coverage > coverage && word_count * sizeof(uint64_t) <= LOSSY_COMPRESSION_MIN_BYTES)) {
+				break;
+			}
+
+			exact = exact && next_coverage == coverage;
+			coverage = next_coverage;
+			shift = next_shift;
+			word_count = next_word_count;
+			dense = occupied == next_last_bit + 1;
+			buf_ = std::move(candidate);
+			owned_bitmap = words.data();
+			bitmap = owned_bitmap;
+		}
+		return original_size - buf_.GetSize();
+	}
+
+	idx_t GetOwnedBitmapSize() const {
+		return buf_.GetSize();
+	}
+
+	bool IsExact() const {
+		return exact;
+	}
+
 	template <typename T, typename CONVERTER>
 	inline bool LookupOne(const Value &value) const {
 		if (value.IsNull()) {
@@ -203,23 +336,7 @@ public:
 		if (count >= PREFETCH_MIN_COUNT && ShouldPrefetch<T, CONVERTER>(key_entries, SelectionVector(), count)) {
 			return LookupPrefetched<T, CONVERTER>(key_entries, SelectionVector(), result_sel, count);
 		}
-		idx_t found_count = 0;
-		for (idx_t i = 0; i < count; i++) {
-			const auto key_entry = key_entries[i];
-			if (!key_entry.IsValid()) {
-				continue;
-			}
-			const U comparable = CONVERTER::Convert(key_entry.GetValue());
-			const U y = comparable - min;
-			const U bit_idx = y >> shift;
-			const uint8_t in_range = y <= span;
-			const uint32_t word_idx = (bit_idx >> WORD_SHIFT) & (0U - in_range);
-			const uint8_t bit = (bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL;
-
-			result_sel.set_index(found_count, i);
-			found_count += bit & in_range;
-		}
-		return found_count;
+		return LookupBitmap<false, T, CONVERTER>(key_entries, SelectionVector(), result_sel, count);
 	}
 
 	template <typename T, typename CONVERTER>
@@ -231,21 +348,29 @@ public:
 		if (count >= PREFETCH_MIN_COUNT && ShouldPrefetch<T, CONVERTER>(key_entries, sel, count)) {
 			return LookupPrefetched<T, CONVERTER>(key_entries, sel, result_sel, count);
 		}
+		return LookupBitmap<true, T, CONVERTER>(key_entries, sel, result_sel, count);
+	}
+
+	template <bool HAS_SELECTION, typename T, typename CONVERTER>
+	idx_t LookupBitmap(const VectorIterator<T> &key_entries, const SelectionVector &sel, SelectionVector &result_sel,
+	                   idx_t count) const {
 		idx_t found_count = 0;
+		const bool check_null = key_entries.CanHaveNull();
 		for (idx_t i = 0; i < count; i++) {
-			const auto key_entry = key_entries[sel.get_index_unsafe(i)];
-			if (!key_entry.IsValid()) {
+			const auto key_entry = key_entries[HAS_SELECTION ? sel.get_index_unsafe(i) : i];
+			if (check_null && !key_entry.IsValid()) {
 				continue;
 			}
-			const U comparable = CONVERTER::Convert(key_entry.GetValue());
+			const U comparable = CONVERTER::Convert(key_entry.GetValueUnsafe());
 			const U y = comparable - min;
+			if (y > span) {
+				continue;
+			}
 			const U bit_idx = y >> shift;
-			const uint8_t in_range = y <= span;
-			const uint32_t word_idx = (bit_idx >> WORD_SHIFT) & (0U - in_range);
-			const uint8_t bit = (bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL;
-
-			result_sel.set_index(found_count, i);
-			found_count += bit & in_range;
+			const uint32_t word_idx = bit_idx >> WORD_SHIFT;
+			if ((bitmap[word_idx] >> (bit_idx & WORD_MASK)) & 1ULL) {
+				result_sel.set_index(found_count++, i);
+			}
 		}
 		return found_count;
 	}
@@ -425,7 +550,13 @@ public:
 
 private:
 	uint64_t LastWordMask() const {
-		return ~uint64_t(0) >> (WORD_MASK - UnsafeNumericCast<idx_t>((span >> shift) & WORD_MASK));
+		return PrefixRangeLastWordMask(UnsafeNumericCast<idx_t>(span >> shift));
+	}
+
+	uhugeint_t CoveredValues(idx_t occupied, idx_t bucket_shift, bool last_set) const {
+		const auto width_mask = (uint64_t(1) << bucket_shift) - 1;
+		const auto unused_tail = last_set ? width_mask - (span & width_mask) : 0;
+		return (uhugeint_t(occupied) << bucket_shift) - unused_tail;
 	}
 
 	bool IsFullyPopulated() const {
@@ -436,12 +567,14 @@ private:
 	static constexpr idx_t PREFETCH_MIN_BYTES = 1024ULL * 1024ULL;
 	static constexpr idx_t PREFETCH_MIN_COUNT = 128;
 	static constexpr idx_t DENSE_BATCH_SIZE = 64;
+	static constexpr idx_t LOSSY_COMPRESSION_MIN_BYTES = 16ULL * 1024;
 	static constexpr idx_t WORD_SHIFT = 6;
 	static constexpr idx_t WORD_MASK = 63;
 
 	bool initialized = false;
 	//! All buckets within span are set, excluding padding bits in the final word.
 	bool dense = false;
+	bool exact = false;
 	U min;
 	U span;
 	idx_t shift;
@@ -535,6 +668,18 @@ public:
 		return bitmap.GetBuildStateSize();
 	}
 
+	idx_t Compress(ClientContext &context, idx_t scratch_budget) override {
+		return IsPublished() ? 0 : bitmap.Compress(context, scratch_budget);
+	}
+
+	idx_t GetOwnedBitmapSize() const override {
+		return bitmap.GetOwnedBitmapSize();
+	}
+
+	bool IsExact() const override {
+		return bitmap.IsExact();
+	}
+
 	idx_t LookupKeys(Vector &keys, SelectionVector &result_sel, idx_t count) const override {
 		if (keys.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 			return bitmap.template LookupOne<T, NumericConverter<T>>(keys.GetValue(0)) ? count : 0;
@@ -613,6 +758,18 @@ public:
 
 	idx_t GetBuildStateSize() const override {
 		return bitmap.GetBuildStateSize();
+	}
+
+	idx_t Compress(ClientContext &context, idx_t scratch_budget) override {
+		return IsPublished() ? 0 : bitmap.Compress(context, scratch_budget);
+	}
+
+	idx_t GetOwnedBitmapSize() const override {
+		return bitmap.GetOwnedBitmapSize();
+	}
+
+	bool IsExact() const override {
+		return false;
 	}
 
 	idx_t LookupKeys(Vector &keys, SelectionVector &result_sel, idx_t count) const override {

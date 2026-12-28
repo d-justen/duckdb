@@ -1,0 +1,7 @@
+# name: benchmark/micro/pushdown/prefix_range_filter_compression_on.benchmark
+# description: Hash join with a compressed prefix-range filter
+# group: [pushdown]
+
+template benchmark/micro/pushdown/prefix_range_filter_compression.benchmark.in
+MODE=on
+DISABLE_COMPRESSION=false

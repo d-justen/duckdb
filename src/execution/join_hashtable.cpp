@@ -1404,7 +1404,7 @@ optional_ptr<PrefixRangeFilter> JoinHashTable::PublishScanPrefixRangeFilter(idx_
 		prefix_range_filters[0] = perfect_hash_table->CreateMembershipFilter();
 		filter = prefix_range_filters[0].get();
 	}
-	if (!filter->IsInitialized()) {
+	if (!filter->IsInitialized() || (join_type == JoinType::ANTI && !filter->IsExact())) {
 		return nullptr;
 	}
 	filter->MarkPublished();
@@ -1458,6 +1458,39 @@ idx_t JoinHashTable::GetPrefixRangeBuildStateSize() const {
 		}
 	}
 	return size;
+}
+
+idx_t JoinHashTable::GetRetainedPrefixRangeSize() const {
+	idx_t size = 0;
+	for (const auto &filter : prefix_range_filters) {
+		if (filter) {
+			size += filter->GetOwnedBitmapSize();
+		}
+	}
+	return size;
+}
+
+idx_t JoinHashTable::CompressScanPrefixRangeFilter(idx_t key_idx, idx_t scratch_budget) {
+	if (join_type == JoinType::ANTI || (key_idx == 0 && membership_lookup == MembershipLookup::ENABLED)) {
+		return 0;
+	}
+	auto filter = GetPrefixRangeFilter(key_idx);
+	if (!filter) {
+		return 0;
+	}
+	const auto released = filter->Compress(context, scratch_budget);
+	if (released == 0) {
+		return 0;
+	}
+	if (key_idx == 0 && !filter->IsExact()) {
+		membership_lookup = MembershipLookup::DISABLED;
+	}
+	const auto retained = filter->GetOwnedBitmapSize();
+	DUCKDB_LOG(context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "CompressPrefixRangeFilter",
+	           {{"key_idx", to_string(key_idx)},
+	            {"original_bytes", to_string(retained + released)},
+	            {"retained_bytes", to_string(retained)}});
+	return released;
 }
 
 void JoinHashTable::SetBuildBloomFilter(idx_t key_idx) {
@@ -1931,7 +1964,7 @@ bool JoinHashTable::TryEnableExactMembershipLookup() {
 		}
 	}
 	auto filter = GetPrefixRangeFilter(0);
-	if (filter && filter->IsInitialized()) {
+	if (filter && filter->IsInitialized() && filter->IsExact()) {
 		// Unique build keys contribute at most one result, so exact membership suffices without reading a row.
 		membership_lookup = MembershipLookup::ENABLED;
 		hash_map.Reset();

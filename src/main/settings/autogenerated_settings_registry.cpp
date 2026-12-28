@@ -96,6 +96,7 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_SETTING(DebugCheckpointSleepMsSetting),
     DUCKDB_SETTING_CALLBACK(DebugDeltaOnlyVariantEncodingEnabledSetting),
     DUCKDB_SETTING(DebugDisableOptimizerSetting),
+    DUCKDB_SETTING(DebugDisablePrefixRangeFilterCompressionSetting),
     DUCKDB_SETTING(EnableCachingOperatorsSetting),
     DUCKDB_SETTING(DebugEvictionQueueSleepMicroSecondsSetting),
     DUCKDB_SETTING(DebugFileDescriptorLimitSetting),

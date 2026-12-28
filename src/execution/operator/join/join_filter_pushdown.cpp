@@ -1107,6 +1107,30 @@ private:
 	HashJoinFilterCopyPhase phase;
 };
 
+idx_t JoinFilterPushdownInfo::CompressPrefixRangeFilters(ClientContext &context, JoinHashTable &ht,
+                                                         optional_ptr<const JoinFilterGlobalState> filter_state) {
+	if (!filter_state || filter_state->deferred_column_filters.empty() || !ht.ShouldBuildPrefixRangeFilter() ||
+	    ht.join_type == JoinType::ANTI || Settings::Get<DebugDisablePrefixRangeFilterCompressionSetting>(context)) {
+		return 0;
+	}
+	const auto budget = GetMemoryBudget(context);
+	const auto retained = ht.GetRetainedPrefixRangeSize() + ht.GetScanBloomAllocationSize();
+	auto scratch_budget = budget - MinValue(budget, retained);
+	vector<bool> considered(ht.equality_predicate_columns.size(), false);
+	idx_t released = 0;
+	for (const auto &target : filter_state->deferred_column_filters) {
+		if (target.type != DeferredRuntimeFilterType::PREFIX_RANGE || considered[target.key_idx]) {
+			continue;
+		}
+		considered[target.key_idx] = true;
+		const auto saved =
+		    ht.CompressScanPrefixRangeFilter(target.key_idx, MinValue(scratch_budget, MAX_PREFIX_RANGE_BUILD_MEMORY));
+		released += saved;
+		scratch_budget += saved;
+	}
+	return released;
+}
+
 void JoinFilterPushdownInfo::FinalizeRuntimeFilters(Pipeline &pipeline, Event &event, const PhysicalOperator &op,
                                                     JoinHashTable &ht, optional_ptr<JoinFilterGlobalState> filter_state,
                                                     idx_t num_threads) {
@@ -1122,7 +1146,7 @@ void JoinFilterPushdownInfo::FinalizeRuntimeFilters(Pipeline &pipeline, Event &e
 			auto remaining = GetMemoryBudget(context);
 			remaining -= MinValue(remaining, ht.GetScanBloomAllocationSize());
 			if (!ht.HasSingleEqualityKey() && ht.GetJoinHashBloomFilter() && ht.ShouldBuildPrefixRangeFilter()) {
-				remaining -= MinValue(remaining, ht.GetPrefixRangeBuildStateSize());
+				remaining -= MinValue(remaining, ht.GetRetainedPrefixRangeSize());
 			}
 			for (auto &column : gstate.deferred_column_filters) {
 				if (column.type != DeferredRuntimeFilterType::BLOOM_FILTER || considered[column.key_idx]) {

@@ -460,6 +460,16 @@
         "index": 35
     },
     {
+        "name": "debug_disable_prefix_range_filter_compression",
+        "section": "debug",
+        "description": "Disable bitmap compression for prefix-range join filters.",
+        "type": "BOOLEAN",
+        "default_scope": "local",
+        "default_value": "false",
+        "is_debug": true,
+        "index": 183
+    },
+    {
         "name": "debug_enable_caching_operators",
         "section": "debug",
         "description": "Enables caching operators that cache intermediate results.",

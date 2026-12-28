@@ -261,6 +261,11 @@ public:
 	//! Consumes a completed state after all writers have finished.
 	virtual void MergeBuildState(unique_ptr<BuildState> state) = 0;
 	virtual idx_t GetBuildStateSize() const = 0;
+	//! Compress a completed, unpublished bitmap and return the number of bytes released.
+	virtual idx_t Compress(ClientContext &context, idx_t scratch_budget) = 0;
+	//! Bytes retained by the filter, excluding shared perfect hash storage.
+	virtual idx_t GetOwnedBitmapSize() const = 0;
+	virtual bool IsExact() const = 0;
 	virtual idx_t LookupKeys(Vector &keys, SelectionVector &result_sel, idx_t count) const = 0;
 	//! result_sel contains local positions into sel rather than source row ids.
 	virtual idx_t LookupKeys(Vector &keys, const SelectionVector &sel, SelectionVector &result_sel,

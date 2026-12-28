@@ -1205,10 +1205,14 @@ private:
 		}
 		sink.hash_table->GetDataCollection().VerifyEverythingPinned();
 		auto &ht = *sink.hash_table;
-		if (!sink.external && ht.TryEnableExactMembershipLookup()) {
-			const auto bucket_size = ht.PointerTableSize(ht.Count());
-			D_ASSERT(bucket_size <= sink.total_size);
-			sink.UpdateInMemoryBuildSize(sink.total_size - bucket_size);
+		if (!sink.external) {
+			auto released = ht.TryEnableExactMembershipLookup() ? ht.PointerTableSize(ht.Count()) : 0;
+			released +=
+			    JoinFilterPushdownInfo::CompressPrefixRangeFilters(sink.context, ht, sink.global_filter_state.get());
+			if (released > 0) {
+				D_ASSERT(released <= sink.total_size);
+				sink.UpdateInMemoryBuildSize(sink.total_size - released);
+			}
 		}
 
 		// Both finalize paths finish writing the chains before reaching here,

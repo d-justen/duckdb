@@ -1,0 +1,92 @@
+# name: test/sql/join/inner/test_prefix_range_filter_compression.test
+# description: Compressed scan filters preserve hash join results
+# group: [inner]
+
+require skip_reload
+
+statement ok
+SET VARIABLE check_runtime_filters =
+    NOT current_setting('debug_force_external') AND NOT current_setting('debug_disable_optimizer')
+    AND NOT current_setting('debug_verify_serializer');
+
+statement ok
+SET disabled_optimizers='join_order,build_side_probe_side,compressed_materialization';
+
+statement ok
+SET dynamic_or_filter_threshold=0;
+
+statement ok
+SET memory_limit='1GB';
+
+statement ok
+CREATE TABLE build_keys AS
+SELECT k, k + 7 AS payload FROM range(262145) t(k)
+WHERE (k < 256 AND k <> 1) OR k >= 261888;
+
+statement ok
+CREATE TABLE probe_keys AS
+SELECT list_extract([1::BIGINT, 0, 255, 256, 262144, 261888, 262145, NULL], i % 8 + 1) AS k
+FROM range(65536) t(i);
+
+statement ok
+PREPARE prf_join AS SELECT count(*), sum(b.payload) FROM probe_keys p JOIN build_keys b USING (k);
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+# The first fold admits k=1, but equality in the join still rejects it.
+query II
+EXECUTE prf_join;
+----
+32768	4295188480
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT NOT getvariable('check_runtime_filters') OR count(*) = 1
+FROM duckdb_logs_parsed('PhysicalOperator')
+WHERE event='CompressPrefixRangeFilter' AND info['original_bytes']::BIGINT > info['retained_bytes']::BIGINT;
+----
+true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SET debug_disable_prefix_range_filter_compression=true;
+
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+query II
+EXECUTE prf_join;
+----
+32768	4295188480
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT count(*) FILTER (WHERE event='CompressPrefixRangeFilter'),
+       NOT getvariable('check_runtime_filters')
+           OR count(*) FILTER (WHERE event='PublishRuntimeFilter' AND info['kind']='PREFIX_RANGE') = 1
+FROM duckdb_logs_parsed('PhysicalOperator');
+----
+0	true
+
+statement ok
+RESET debug_disable_prefix_range_filter_compression;
+
+statement ok
+INSERT INTO build_keys VALUES (1, 41), (NULL, 701);
+
+query II
+EXECUTE prf_join;
+----
+40960	4295524352
+
+query II
+SELECT count(*), sum(b.payload) FROM probe_keys p JOIN build_keys b ON p.k IS NOT DISTINCT FROM b.k;
+----
+49152	4301266944

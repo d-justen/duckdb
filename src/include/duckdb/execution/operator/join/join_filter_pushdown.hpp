@@ -174,6 +174,9 @@ public:
 	static idx_t GetMemoryBudget(ClientContext &context);
 	static void InitializeBloomFilters(ClientContext &context, const PhysicalComparisonJoin &op, JoinHashTable &ht,
 	                                   shared_ptr<BloomFilter> recycled_filter = nullptr);
+	//! Compress each completed positive scan filter once and return the bytes released.
+	static idx_t CompressPrefixRangeFilters(ClientContext &context, JoinHashTable &ht,
+	                                        optional_ptr<const JoinFilterGlobalState> gstate);
 	//! Complete optional read preparation before publishing filters and finalizing the hash table.
 	static void FinalizeRuntimeFilters(Pipeline &pipeline, Event &event, const PhysicalOperator &op, JoinHashTable &ht,
 	                                   optional_ptr<JoinFilterGlobalState> gstate, idx_t num_threads);

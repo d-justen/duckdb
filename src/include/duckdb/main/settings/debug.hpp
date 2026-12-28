@@ -104,6 +104,18 @@ struct DebugDisableOptimizerSetting {
 	static constexpr idx_t SettingIndex = 35;
 };
 
+struct DebugDisablePrefixRangeFilterCompressionSetting {
+	using RETURN_TYPE = bool;
+	static constexpr const char *Name = "debug_disable_prefix_range_filter_compression";
+	static constexpr const char *Description = "Disable bitmap compression for prefix-range join filters.";
+	static constexpr const char *InputType = "BOOLEAN";
+	static constexpr bool IsDebug = true;
+	static constexpr bool IsDeprecated = false;
+	static constexpr const char *DefaultValue = "false";
+	static constexpr SettingScopeTarget Scope = SettingScopeTarget::LOCAL_DEFAULT;
+	static constexpr idx_t SettingIndex = 183;
+};
+
 struct EnableCachingOperatorsSetting {
 	using RETURN_TYPE = bool;
 	static constexpr const char *Name = "debug_enable_caching_operators";

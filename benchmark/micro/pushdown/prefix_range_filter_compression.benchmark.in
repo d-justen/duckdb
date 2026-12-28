@@ -1,0 +1,27 @@
+name Prefix Range Filter Compression (${MODE})
+group join
+
+argument probe_order i
+argument layout clustered
+
+load
+SET memory_limit='1GB';
+SET disabled_optimizers='join_order,build_side_probe_side,compressed_materialization';
+SET debug_disable_prefix_range_filter_compression=${DISABLE_COMPRESSION};
+CREATE TABLE build_keys AS
+SELECT CASE WHEN '${layout}' = 'clustered' THEN c * 524288 + j ELSE (c * 2048 + j) * 254 END AS k, c + j AS payload
+FROM range(128) clusters(c), range(2048) offsets(j)
+WHERE j <> 1;
+CREATE TABLE probe_keys AS
+SELECT (i * 104729) % 66586624 AS k
+FROM range(8000000) input(i)
+ORDER BY ${probe_order};
+
+run
+SELECT count(*), sum(b.payload) FROM probe_keys p JOIN build_keys b USING (k);
+
+result II layout=clustered
+31480	34228331
+
+result II layout=scattered
+31484	34283485
