@@ -168,9 +168,12 @@ public:
 		dense = false;
 	}
 
-	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context) const {
+	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context, bool shrinkable) const {
 		D_ASSERT(word_count > 0);
-		auto state_data = BufferAllocator::Get(context).AllocateShrinkable(BitmapAllocationSize(word_count));
+		auto &allocator = BufferAllocator::Get(context);
+		const auto heap_size = BitmapAllocationSize(word_count);
+		auto state_data = shrinkable ? allocator.AllocateShrinkable(word_count * sizeof(uint64_t), heap_size)
+		                             : allocator.AllocateHuge(heap_size);
 		auto words = BitmapWords(state_data, word_count);
 		std::fill_n(words.data(), word_count, 0);
 		return make_uniq<PrefixRangeBitmapBuildState>(std::move(state_data), words.data());
@@ -644,8 +647,8 @@ public:
 		bitmap.Initialize(min, max - min, max_bits, number_of_rows);
 	}
 
-	unique_ptr<BuildState> InitializeBuildState(ClientContext &context) const override {
-		return bitmap.InitializeBuildState(context);
+	unique_ptr<BuildState> InitializeBuildState(ClientContext &context, bool shrinkable) const override {
+		return bitmap.InitializeBuildState(context, shrinkable);
 	}
 
 	void InsertKeys(Vector &keys, BuildState &state) const override {
@@ -736,8 +739,8 @@ public:
 		bitmap.Initialize(min, max - min, max_bits, number_of_rows);
 	}
 
-	unique_ptr<BuildState> InitializeBuildState(ClientContext &context) const override {
-		return bitmap.InitializeBuildState(context);
+	unique_ptr<BuildState> InitializeBuildState(ClientContext &context, bool shrinkable) const override {
+		return bitmap.InitializeBuildState(context, shrinkable);
 	}
 
 	void InsertKeys(Vector &keys, BuildState &state) const override {

@@ -37,6 +37,7 @@ class BufferHandle;
 class ColumnDataCollection;
 struct ColumnDataAppendState;
 struct ClientConfig;
+struct JoinFilterGlobalState;
 struct ResidualPredicateInfo;
 class PhysicalHashJoin;
 
@@ -845,8 +846,8 @@ public:
 
 	bool ShouldBuildPrefixRangeFilter() const;
 
-	//! One build state per key column with a prefix-range filter, null for the other key columns
-	PrefixRangeBuildStates InitializePrefixRangeBuildState();
+	//! One build state per filtered key. Only the retained lane receives scan filters eligible for compression.
+	PrefixRangeBuildStates InitializePrefixRangeBuildState(optional_ptr<const JoinFilterGlobalState> retained_filters);
 	idx_t GetPrefixRangeBuildStateSize() const;
 	void MergePrefixRangeBuildState(PrefixRangeBuildStates &states);
 	idx_t GetRetainedPrefixRangeSize() const;
@@ -892,6 +893,7 @@ public:
 	                   ProbeSpillLocalAppendState &spill_state, DataChunk &spill_chunk);
 
 private:
+	bool IsExactMembershipLookupCandidate() const;
 	//! Buffers reused across chunks to fill the per-key-column filters
 	struct KeyFilterBuildScratch {
 		explicit KeyFilterBuildScratch(JoinHashTable &ht);

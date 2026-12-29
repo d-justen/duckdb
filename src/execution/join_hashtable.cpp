@@ -19,6 +19,7 @@
 #include "duckdb/execution/operator/join/physical_hash_join.hpp"
 #include "duckdb/execution/perfect_hash_join_table.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/settings/debug.hpp"
 #include "duckdb/main/settings/sql.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -1438,12 +1439,23 @@ void JoinHashTable::InitializePrefixRangeFilter(idx_t key_idx, const Value &min,
 	}
 }
 
-JoinHashTable::PrefixRangeBuildStates JoinHashTable::InitializePrefixRangeBuildState() {
+JoinHashTable::PrefixRangeBuildStates
+JoinHashTable::InitializePrefixRangeBuildState(optional_ptr<const JoinFilterGlobalState> retained_filters) {
 	D_ASSERT(ShouldBuildPrefixRangeFilter());
+	const auto may_compress = retained_filters && join_type != JoinType::ANTI &&
+	                          !Settings::Get<DebugDisablePrefixRangeFilterCompressionSetting>(context);
+	const auto membership_candidate = may_compress && IsExactMembershipLookupCandidate();
 	PrefixRangeBuildStates states(prefix_range_filters.size());
 	for (idx_t key_idx = 0; key_idx < prefix_range_filters.size(); key_idx++) {
 		if (prefix_range_filters[key_idx]) {
-			states[key_idx] = prefix_range_filters[key_idx]->InitializeBuildState(context);
+			const auto shrinkable = may_compress && !(key_idx == 0 && membership_candidate) &&
+			                        std::any_of(retained_filters->deferred_column_filters.begin(),
+			                                    retained_filters->deferred_column_filters.end(),
+			                                    [key_idx](const DeferredColumnFilter &filter) {
+				                                    return filter.type == DeferredRuntimeFilterType::PREFIX_RANGE &&
+				                                           filter.key_idx == key_idx;
+			                                    });
+			states[key_idx] = prefix_range_filters[key_idx]->InitializeBuildState(context, shrinkable);
 		}
 	}
 	return states;
@@ -1949,19 +1961,16 @@ bool JoinHashTable::TryProbePerfectHashTable(ScanStructure &scan_structure, Data
 	return false;
 }
 
+bool JoinHashTable::IsExactMembershipLookupCandidate() const {
+	return membership_lookup == MembershipLookup::EXACT_BITMAP && !perfect_hash_table && join_type == JoinType::INNER &&
+	       conditions.size() == 1 && conditions[0].GetComparisonType() == ExpressionType::COMPARE_EQUAL &&
+	       !residual_predicate &&
+	       std::all_of(output_columns.begin(), output_columns.end(), [](idx_t column) { return column == 0; });
+}
+
 bool JoinHashTable::TryEnableExactMembershipLookup() {
-	if (membership_lookup != MembershipLookup::EXACT_BITMAP) {
+	if (!IsExactMembershipLookupCandidate() || chains_longer_than_one.load(std::memory_order_relaxed)) {
 		return false;
-	}
-	if (perfect_hash_table || join_type != JoinType::INNER || conditions.size() != 1 ||
-	    conditions[0].GetComparisonType() != ExpressionType::COMPARE_EQUAL || residual_predicate ||
-	    chains_longer_than_one.load(std::memory_order_relaxed)) {
-		return false;
-	}
-	for (auto column : output_columns) {
-		if (column != 0) {
-			return false;
-		}
 	}
 	auto filter = GetPrefixRangeFilter(0);
 	if (filter && filter->IsInitialized() && filter->IsExact()) {

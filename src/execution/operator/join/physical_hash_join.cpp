@@ -934,9 +934,13 @@ static void ExecuteHashJoinTableInitTask(HashJoinGlobalSinkState &sink, idx_t en
 }
 
 struct PrefixRangeBuildLane {
+	explicit PrefixRangeBuildLane(optional_ptr<const JoinFilterGlobalState> retained_filters)
+	    : retained_filters(retained_filters) {
+	}
+
 	JoinHashTable::PrefixRangeBuildStates &GetStates(JoinHashTable &ht) {
 		// Allow build workers to initialize different lanes concurrently.
-		CallOnce(initialize_once, [&] { states = ht.InitializePrefixRangeBuildState(); });
+		CallOnce(initialize_once, [&] { states = ht.InitializePrefixRangeBuildState(retained_filters); });
 		return states;
 	}
 
@@ -944,6 +948,7 @@ struct PrefixRangeBuildLane {
 	idx_t task_count = 0;
 
 private:
+	const optional_ptr<const JoinFilterGlobalState> retained_filters;
 	OnceFlag initialize_once;
 };
 
@@ -1206,7 +1211,15 @@ private:
 		sink.hash_table->GetDataCollection().VerifyEverythingPinned();
 		auto &ht = *sink.hash_table;
 		if (!sink.external) {
-			auto released = ht.TryEnableExactMembershipLookup() ? ht.PointerTableSize(ht.Count()) : 0;
+			idx_t released = 0;
+			if (ht.ShouldBuildPrefixRangeFilter()) {
+				// The build reservation uses heap sizes, which bound the actual retained backing.
+				const auto estimated = ht.GetPrefixRangeBuildStateSize();
+				const auto retained = ht.GetRetainedPrefixRangeSize();
+				D_ASSERT(retained <= estimated);
+				released = estimated - retained;
+			}
+			released += ht.TryEnableExactMembershipLookup() ? ht.PointerTableSize(ht.Count()) : 0;
 			released +=
 			    JoinFilterPushdownInfo::CompressPrefixRangeFilters(sink.context, ht, sink.global_filter_state.get());
 			if (released > 0) {
@@ -1249,7 +1262,10 @@ private:
 		const auto lane_count = MinValue<idx_t>(task_count, lanes_within_budget);
 		prefix_range_lanes.reserve(lane_count);
 		for (idx_t lane_idx = 0; lane_idx < lane_count; lane_idx++) {
-			prefix_range_lanes.push_back(make_uniq<PrefixRangeBuildLane>());
+			// The first completed lane in merge order supplies the retained bitmaps.
+			const optional_ptr<const JoinFilterGlobalState> retained_filters =
+			    lane_idx == 0 && !sink.external ? sink.global_filter_state.get() : nullptr;
+			prefix_range_lanes.push_back(make_uniq<PrefixRangeBuildLane>(retained_filters));
 		}
 		if (lane_count == 1) {
 			// With one lane there is no initialization to parallelize.

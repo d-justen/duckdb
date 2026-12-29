@@ -8,6 +8,12 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
+#include "duckdb/execution/join_hashtable.hpp"
+#include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
+#include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
+#include "duckdb/execution/operator/join/physical_hash_join.hpp"
+#include "duckdb/execution/operator/scan/physical_dummy_scan.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -100,28 +106,127 @@ TEST_CASE("Prefix range bitmap folding preserves aligned runs across word bounda
 	}
 }
 
-static constexpr int64_t LOSSY_FOLD_DOMAIN_SIZE = 1048577;
+static constexpr int64_t LOSSY_FOLD_DOMAIN_SIZE = 1048576;
 
-static unique_ptr<PrefixRangeFilter> CreateLossyFoldFixture(ClientContext &context) {
-	// The first candidate is large enough to exceed the buffer pool's cached accounting threshold.
+static unique_ptr<PrefixRangeFilter> CreateLossyFoldFixture(ClientContext &context,
+                                                            int64_t domain_size = LOSSY_FOLD_DOMAIN_SIZE) {
 	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
-	filter->Initialize(context, 513, Value::BIGINT(0), Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 1),
-	                   LOSSY_FOLD_DOMAIN_SIZE);
-	Vector keys(LogicalType::BIGINT, 513);
+	filter->Initialize(context, 512, Value::BIGINT(0), Value::BIGINT(domain_size - 1), domain_size);
+	Vector keys(LogicalType::BIGINT, 512);
 	{
-		auto writer = FlatVector::Writer<int64_t>(keys, 513);
+		auto writer = FlatVector::Writer<int64_t>(keys, 512);
 		for (int64_t key = 0; key < 256; key++) {
 			writer.WriteValue(key == 1 ? 0 : key);
 		}
-		for (int64_t key = LOSSY_FOLD_DOMAIN_SIZE - 257; key < LOSSY_FOLD_DOMAIN_SIZE; key++) {
+		for (int64_t key = domain_size - 256; key < domain_size; key++) {
 			writer.WriteValue(key);
 		}
 	}
-	auto build = filter->InitializeBuildState(context);
+	auto build = filter->InitializeBuildState(context, true);
 	filter->InsertKeys(keys, *build);
 	filter->MergeBuildState(std::move(build));
 	return filter;
 }
+
+TEST_CASE("Shrinkable backing charges whole pages within the heap allocation", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET enable_block_allocator=true;"));
+	auto &manager = BufferManager::GetBufferManager(*con.context);
+	auto &allocator = manager.GetBufferAllocator();
+	const auto baseline = manager.GetUsedMemory();
+	constexpr idx_t ALIGNED_SIZE = 1ULL << 20;
+	constexpr idx_t RETAINED_SIZE = ALIGNED_SIZE / 2;
+	constexpr idx_t ALIGNMENT_SLACK = 64;
+
+	SECTION("The charged size rounds the payload, and shrinking returns only whole pages") {
+		constexpr idx_t PAYLOAD_SIZE = ALIGNED_SIZE - sizeof(uint64_t);
+		auto buffer = allocator.AllocateShrinkable(PAYLOAD_SIZE, PAYLOAD_SIZE + ALIGNMENT_SLACK);
+		const auto allocated = buffer.GetSize();
+		REQUIRE(manager.GetUsedMemory() == baseline + allocated);
+		buffer.get()[0] = 15;
+		buffer.ReleaseTail(RETAINED_SIZE - sizeof(uint64_t));
+#if INTPTR_MAX == INT64_MAX && (defined(__linux__) || defined(__APPLE__))
+		REQUIRE(allocated == ALIGNED_SIZE);
+		REQUIRE(buffer.GetSize() == RETAINED_SIZE);
+#endif
+		REQUIRE(buffer.get()[0] == 15);
+		REQUIRE(manager.GetUsedMemory() == baseline + buffer.GetSize());
+		buffer.Reset();
+		REQUIRE(manager.GetUsedMemory() == baseline);
+	}
+	SECTION("A payload crossing a page boundary uses the heap when the mapping costs more") {
+		constexpr idx_t PAYLOAD_SIZE = ALIGNED_SIZE + sizeof(uint64_t);
+		constexpr idx_t HEAP_SIZE = PAYLOAD_SIZE + ALIGNMENT_SLACK;
+		manager.SetMemoryLimit(baseline + HEAP_SIZE);
+		auto buffer = allocator.AllocateShrinkable(PAYLOAD_SIZE, HEAP_SIZE);
+		REQUIRE(buffer.GetSize() == HEAP_SIZE);
+		buffer.ReleaseTail(RETAINED_SIZE);
+		REQUIRE(buffer.GetSize() == HEAP_SIZE);
+		REQUIRE(manager.GetUsedMemory() == baseline + HEAP_SIZE);
+		buffer.Reset();
+		REQUIRE(manager.GetUsedMemory() == baseline);
+	}
+}
+
+#if INTPTR_MAX == INT64_MAX && (defined(__linux__) || defined(__APPLE__))
+TEST_CASE("Only retained prefix range scan bitmaps use shrinkable backing", "[filter][prefix_range]") {
+	const bool disable_compression = GENERATE(false, true);
+	DuckDB db;
+	Connection con(db);
+	auto &context = *con.context;
+	REQUIRE_NO_FAIL(con.Query("SET enable_block_allocator=true;"));
+	if (disable_compression) {
+		REQUIRE_NO_FAIL(con.Query("SET debug_disable_prefix_range_filter_compression=true;"));
+	}
+	PhysicalPlan plan(Allocator::Get(context));
+	auto &op = plan.Make<PhysicalDummyScan>(vector<LogicalType> {LogicalType::BIGINT}, 0);
+	vector<JoinCondition> conditions;
+	for (idx_t key_idx = 0; key_idx < 2; key_idx++) {
+		conditions.emplace_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, key_idx),
+		                        make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, key_idx),
+		                        ExpressionType::COMPARE_EQUAL);
+	}
+	const vector<idx_t> output_columns;
+	JoinHashTable ht(context, op, conditions, {}, JoinType::INNER, 0, output_columns, nullptr);
+	auto layout = make_shared_ptr<TupleDataLayout>();
+	layout->Initialize({LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::HASH},
+	                   TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+	ht.FinishInitWithLayout(layout);
+	DataChunk build_row;
+	build_row.Initialize(Allocator::Get(context), layout->GetTypes());
+	FlatVector::Writer<int64_t>(build_row.data[0], 1).WriteValue(0);
+	FlatVector::Writer<int64_t>(build_row.data[1], 1).WriteValue(0);
+	FlatVector::Writer<hash_t>(build_row.data[2], 1).WriteValue(0);
+	build_row.CheckCardinality(1);
+	ht.GetDataCollection().Append(build_row);
+	constexpr idx_t DOMAIN_SIZE = 1ULL << 20;
+	const auto min = Value::BIGINT(0);
+	const auto max = Value::BIGINT(DOMAIN_SIZE - 1);
+	for (idx_t key_idx = 0; key_idx < 2; key_idx++) {
+		ht.InitializePrefixRangeFilter(key_idx, min, max, DOMAIN_SIZE);
+	}
+	JoinFilterGlobalState scan_filters;
+	scan_filters.deferred_column_filters.push_back(
+	    {nullptr, DeferredRuntimeFilterType::PREFIX_RANGE, {}, ProjectionIndex(0), 1});
+	auto &manager = BufferManager::GetBufferManager(context);
+	const auto baseline = manager.GetUsedMemory();
+	const auto heap_size = PrefixRangeFilter::ExactBitmapSize(DOMAIN_SIZE - 1);
+	const auto retained_scan_size = disable_compression ? heap_size : DOMAIN_SIZE / 8;
+	REQUIRE(ht.GetPrefixRangeBuildStateSize() == 2 * heap_size);
+
+	auto retained_lane = ht.InitializePrefixRangeBuildState(scan_filters);
+	REQUIRE(manager.GetUsedMemory() == baseline + heap_size + retained_scan_size);
+	auto merge_lane = ht.InitializePrefixRangeBuildState(nullptr);
+	REQUIRE(manager.GetUsedMemory() == baseline + 3 * heap_size + retained_scan_size);
+
+	ht.MergePrefixRangeBuildState(retained_lane);
+	ht.MergePrefixRangeBuildState(merge_lane);
+	REQUIRE(ht.GetPrefixRangeFilter(0)->GetOwnedBitmapSize() == heap_size);
+	REQUIRE(ht.GetPrefixRangeFilter(1)->GetOwnedBitmapSize() == retained_scan_size);
+	REQUIRE(manager.GetUsedMemory() == baseline + heap_size + retained_scan_size);
+}
+#endif
 
 TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted lossy level",
           "[filter][prefix_range]") {
@@ -188,38 +293,37 @@ TEST_CASE("Prefix range bitmap folding preserves buffered memory charges under p
 	REQUIRE_NOTHROW(manager.GetBufferAllocator().Allocate(REQUIRED_SIZE));
 }
 
-struct PrefixRangeScratchHook : PrivateAllocatorData {
-	idx_t scratch_size = 0;
-	std::function<void()> on_scratch;
+struct PrefixRangeAllocationHook : PrivateAllocatorData {
+	idx_t bitmap_size = 0;
+	std::function<void()> on_bitmap;
 
 	static data_ptr_t Allocate(PrivateAllocatorData *data, idx_t size) {
-		auto &hook = data->Cast<PrefixRangeScratchHook>();
-		if (size == hook.scratch_size && hook.on_scratch) {
-			auto callback = std::move(hook.on_scratch);
+		auto &hook = data->Cast<PrefixRangeAllocationHook>();
+		if (size == hook.bitmap_size && hook.on_bitmap) {
+			auto callback = std::move(hook.on_bitmap);
 			callback();
 		}
 		return Allocator::DefaultAllocate(data, size);
 	}
 };
 
-TEST_CASE("Prefix range bitmap folding leaves room for concurrent required blocks", "[filter][prefix_range]") {
+TEST_CASE("Prefix range heap fallback leaves room for concurrent required blocks", "[filter][prefix_range]") {
 	DBConfig config;
-	auto hook_state = make_uniq<PrefixRangeScratchHook>();
+	auto hook_state = make_uniq<PrefixRangeAllocationHook>();
 	auto &hook = *hook_state;
-	config.allocator = make_uniq<Allocator>(PrefixRangeScratchHook::Allocate, Allocator::DefaultFree,
+	config.allocator = make_uniq<Allocator>(PrefixRangeAllocationHook::Allocate, Allocator::DefaultFree,
 	                                        Allocator::DefaultReallocate, std::move(hook_state));
 	DuckDB db(nullptr, &config);
 	Connection con(db);
 	Connection other(db);
 	REQUIRE_NO_FAIL(con.Query("SET threads=1; SET async_threads=0; SET temp_directory='';"));
-	auto filter = CreateLossyFoldFixture(*con.context);
-	const auto original_size = filter->GetOwnedBitmapSize();
 	auto &manager = BufferManager::GetBufferManager(*con.context);
 	const auto previous_limit = manager.GetMaxMemory();
-	constexpr idx_t REQUIRED_BLOCKS = 16;
+	constexpr auto DOMAIN_SIZE = LOSSY_FOLD_DOMAIN_SIZE + 1;
+	const auto heap_size = PrefixRangeFilter::ExactBitmapSize(DOMAIN_SIZE - 1);
+	constexpr idx_t REQUIRED_BLOCKS = 5;
 	const auto required_size = REQUIRED_BLOCKS * manager.GetBlockAllocSize();
-	manager.SetMemoryLimit(manager.GetUsedMemory() + required_size);
-	REQUIRE(manager.GetMaxMemory() - manager.GetUsedMemory() == required_size);
+	manager.SetMemoryLimit(manager.GetUsedMemory() + heap_size + required_size);
 
 	std::future<void> required_blocks;
 	auto allocate_required_blocks = [&] {
@@ -233,17 +337,17 @@ TEST_CASE("Prefix range bitmap folding leaves room for concurrent required block
 		});
 		required_blocks.wait();
 	};
-	// If scratch is admitted, hold its charge until the other connection has tried to allocate its blocks.
-	hook.scratch_size = PrefixRangeFilter::ExactBitmapSize((LOSSY_FOLD_DOMAIN_SIZE - 1) >> 1);
-	hook.on_scratch = allocate_required_blocks;
-	const auto compression = filter->Compress(*con.context);
-	hook.on_scratch = nullptr;
-	if (!required_blocks.valid()) {
-		allocate_required_blocks();
-	}
+	// Pause the build after the pool has charged the required bitmap, and allocate the rest from another connection.
+	hook.bitmap_size = heap_size;
+	hook.on_bitmap = allocate_required_blocks;
+	auto filter = CreateLossyFoldFixture(*con.context, DOMAIN_SIZE);
+	hook.on_bitmap = nullptr;
+	REQUIRE(required_blocks.valid());
 	REQUIRE_NOTHROW(required_blocks.get());
+	const auto compression = filter->Compress(*con.context);
 	REQUIRE(compression.folded);
-	REQUIRE(filter->GetOwnedBitmapSize() == original_size - compression.released);
+	REQUIRE(compression.released == 0);
+	REQUIRE(filter->GetOwnedBitmapSize() == heap_size);
 	manager.SetMemoryLimit(previous_limit);
 }
 

@@ -255,7 +255,8 @@ public:
 
 	virtual ~PrefixRangeFilter() = default;
 	virtual void Initialize(ClientContext &context, idx_t number_of_rows, Value min, Value max, idx_t max_bits) = 0;
-	virtual unique_ptr<BuildState> InitializeBuildState(ClientContext &context) const = 0;
+	//! Only a build state retained for scan compression needs shrinkable backing.
+	virtual unique_ptr<BuildState> InitializeBuildState(ClientContext &context, bool shrinkable = false) const = 0;
 	virtual void InsertKeys(Vector &keys, BuildState &state) const = 0;
 	virtual void InsertKeysParallel(Vector &keys, BuildState &state) const = 0;
 	//! Consumes a completed state after all writers have finished.
