@@ -261,8 +261,12 @@ public:
 	//! Consumes a completed state after all writers have finished.
 	virtual void MergeBuildState(unique_ptr<BuildState> state) = 0;
 	virtual idx_t GetBuildStateSize() const = 0;
-	//! Compress a completed, unpublished bitmap and return the number of bytes released.
-	virtual idx_t Compress(ClientContext &context, idx_t scratch_budget) = 0;
+	struct CompressionResult {
+		bool folded = false;
+		idx_t released = 0;
+	};
+	//! Compress a completed, unpublished bitmap and report any released backing.
+	virtual CompressionResult Compress(ClientContext &context) = 0;
 	//! Bytes retained by the filter, excluding shared perfect hash storage.
 	virtual idx_t GetOwnedBitmapSize() const = 0;
 	virtual bool IsExact() const = 0;

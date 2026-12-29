@@ -34,15 +34,11 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
-#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/planner/table_filter_state.hpp"
-
-#include <new>
 
 namespace duckdb {
 
@@ -65,7 +61,7 @@ idx_t PrefixRangeFilter::ExactBitmapSize(uhugeint_t span) {
 }
 
 static array_ptr<uint64_t> BitmapWords(HugeAllocation &buffer, idx_t word_count) {
-	const auto aligned = (64ULL + reinterpret_cast<uint64_t>(buffer.get())) & ~63ULL;
+	const auto aligned = (63ULL + reinterpret_cast<uint64_t>(buffer.get())) & ~63ULL;
 	return {reinterpret_cast<uint64_t *>(aligned), word_count};
 }
 
@@ -98,29 +94,29 @@ static uint64_t PrefixRangeLastWordMask(idx_t last_bit) {
 	return ~uint64_t(0) >> (63 - (last_bit & 63));
 }
 
-static idx_t FoldPrefixRangeWords(unsafe_array_ptr<const uint64_t> source, idx_t source_last_bit,
-                                  unsafe_array_ptr<uint64_t> target) {
-	D_ASSERT(source.size() == (source_last_bit >> 6) + 1);
-	D_ASSERT(target.size() == (source.size() + 1) / 2);
-	idx_t occupied = 0;
-	for (idx_t i = 0; i + 1 < target.size(); i++) {
-		const auto low = source[2 * i];
-		const auto high = source[2 * i + 1];
+//! Pack forward, reading both source words before overwriting either. Count pairs for the next fold.
+static idx_t FoldPrefixRangeWords(unsafe_array_ptr<uint64_t> words, idx_t last_bit) {
+	D_ASSERT(words.size() == (last_bit >> 6) + 1);
+	const auto folded_count = (words.size() + 1) / 2;
+	idx_t paired_buckets = 0;
+	for (idx_t i = 0; i + 1 < folded_count; i++) {
+		const auto low = words[2 * i];
+		const auto high = words[2 * i + 1];
 		if ((low | high) == 0) {
-			target[i] = 0;
+			words[i] = 0;
 			continue;
 		}
 		const auto word = FoldPrefixRangeWord(low) | (FoldPrefixRangeWord(high) << 32);
-		target[i] = word;
-		occupied += PrefixRangePopCount(word);
+		words[i] = word;
+		paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(word));
 	}
-	auto last_word = FoldPrefixRangeWord(source[source.size() - 1] & PrefixRangeLastWordMask(source_last_bit));
-	if (source.size() % 2 == 0) {
-		last_word = FoldPrefixRangeWord(source[source.size() - 2]) | (last_word << 32);
+	auto last_word = FoldPrefixRangeWord(words[words.size() - 1] & PrefixRangeLastWordMask(last_bit));
+	if (words.size() % 2 == 0) {
+		last_word = FoldPrefixRangeWord(words[words.size() - 2]) | (last_word << 32);
 	}
-	last_word &= PrefixRangeLastWordMask(source_last_bit >> 1);
-	target[target.size() - 1] = last_word;
-	return occupied + PrefixRangePopCount(last_word);
+	last_word &= PrefixRangeLastWordMask(last_bit >> 1);
+	words[folded_count - 1] = last_word;
+	return paired_buckets + PrefixRangePopCount(PairPrefixRangeBuckets(last_word));
 }
 
 struct PrefixRangeBitmapBuildState : public PrefixRangeFilter::BuildState {
@@ -174,7 +170,7 @@ public:
 
 	unique_ptr<PrefixRangeBitmapBuildState> InitializeBuildState(ClientContext &context) const {
 		D_ASSERT(word_count > 0);
-		auto state_data = BufferAllocator::Get(context).AllocateHuge(BitmapAllocationSize(word_count));
+		auto state_data = BufferAllocator::Get(context).AllocateShrinkable(BitmapAllocationSize(word_count));
 		auto words = BitmapWords(state_data, word_count);
 		std::fill_n(words.data(), word_count, 0);
 		return make_uniq<PrefixRangeBitmapBuildState>(std::move(state_data), words.data());
@@ -227,9 +223,9 @@ public:
 		return BitmapAllocationSize(word_count);
 	}
 
-	idx_t Compress(ClientContext &context, idx_t scratch_budget) {
-		if (!buf_.IsSet() || dense || word_count <= 1 || BitmapAllocationSize((word_count + 1) / 2) > scratch_budget) {
-			return 0;
+	PrefixRangeFilter::CompressionResult Compress(ClientContext &context) {
+		if (!buf_.IsSet() || dense || word_count <= 1) {
+			return {};
 		}
 
 		const auto original_size = buf_.GetSize();
@@ -252,14 +248,14 @@ public:
 			}
 			// Count only complete pairs to lower-bound the extra coverage before seeing the tail.
 			if (2 * paired_buckets - positives > added_bucket_limit) {
-				return 0;
+				return {};
 			}
 		}
 		const auto tail = bitmap[complete_words] & LastWordMask();
 		positives += PrefixRangePopCount(tail);
 		paired_buckets += PrefixRangePopCount(PairPrefixRangeBuckets(tail));
 		if (positives == 0) {
-			return 0;
+			return {};
 		}
 
 		// Each occupied original bucket contains at least one distinct comparable value.
@@ -267,61 +263,35 @@ public:
 		// Cap the modeled false-positive rate at 0.1% and cumulative coverage growth at 1/16.
 		const auto fpr_limit = uhugeint_t(positives) + (domain - positives) / FPR_DENOMINATOR;
 		const auto coverage_limit = MinValue(fpr_limit, initial_coverage + (initial_coverage >> COVERAGE_GROWTH_SHIFT));
-		const auto last_pair_set = (tail >> (initial_last_bit & (WORD_MASK - 1))) != 0;
-		const auto first_coverage = CoveredValues(paired_buckets, shift + 1, last_pair_set);
-		// A rejected first fold needs no candidate allocation or packing.
-		if (first_coverage > coverage_limit ||
-		    (first_coverage > initial_coverage && word_count * sizeof(uint64_t) <= LOSSY_COMPRESSION_MIN_BYTES)) {
-			return 0;
-		}
-
-		auto &manager = BufferManager::GetBufferManager(context);
-		auto &scheduler = context.GetContext().GetTaskScheduler();
-		const auto workers = MaxValue<idx_t>(1, scheduler.NumberOfThreads() + scheduler.NumberOfAsyncThreads());
-		const auto block_size = manager.GetBlockAllocSize();
-		if (block_size > manager.GetMaxMemory() / workers / 2) {
-			return 0;
-		}
-		// Leave room for required buffers, including when several connections share a small worker pool.
-		const auto headroom = MaxValue<idx_t>(MIN_COMPRESSION_HEADROOM, block_size * workers * 2);
-		auto &allocator = manager.GetBufferAllocator();
+		const auto original_shift = shift;
 		auto coverage = initial_coverage;
 		while (word_count > 1 && !dense) {
 			const auto last_bit = UnsafeNumericCast<idx_t>(span >> shift);
 			const auto next_last_bit = last_bit >> 1;
-			const auto next_word_count = (next_last_bit >> WORD_SHIFT) + 1;
-			context.InterruptCheck();
-			HugeAllocation candidate;
-			try {
-				candidate = allocator.TryAllocateHuge(BitmapAllocationSize(next_word_count), headroom);
-			} catch (const OutOfMemoryException &) {
-				break;
-			} catch (const std::bad_alloc &) {
-				break;
-			}
-			if (!candidate.IsSet()) {
-				break;
-			}
-			auto words = BitmapWords(candidate, next_word_count);
-			const auto occupied = FoldPrefixRangeWords({bitmap, word_count}, last_bit, {words.data(), words.size()});
 			const auto next_shift = shift + 1;
-			const auto last_set = (words[next_word_count - 1] >> (next_last_bit & WORD_MASK)) & 1;
-			const auto next_coverage = CoveredValues(occupied, next_shift, last_set != 0);
+			const auto last_pair_set =
+			    ((owned_bitmap[word_count - 1] & LastWordMask()) >> (last_bit & (WORD_MASK - 1))) != 0;
+			const auto next_coverage = CoveredValues(paired_buckets, next_shift, last_pair_set);
 			if (next_coverage > coverage_limit ||
 			    (next_coverage > coverage && word_count * sizeof(uint64_t) <= LOSSY_COMPRESSION_MIN_BYTES)) {
 				break;
 			}
 
+			context.InterruptCheck();
+			const auto occupied = paired_buckets;
+			paired_buckets = FoldPrefixRangeWords({owned_bitmap, word_count}, last_bit);
 			exact = exact && next_coverage == coverage;
 			coverage = next_coverage;
 			shift = next_shift;
-			word_count = next_word_count;
+			word_count = (next_last_bit >> WORD_SHIFT) + 1;
 			dense = occupied == next_last_bit + 1;
-			buf_ = std::move(candidate);
-			owned_bitmap = words.data();
-			bitmap = owned_bitmap;
 		}
-		return original_size - buf_.GetSize();
+		if (shift == original_shift) {
+			return {};
+		}
+		const auto bitmap_offset = reinterpret_cast<data_ptr_t>(owned_bitmap) - buf_.get();
+		buf_.ReleaseTail(idx_t(bitmap_offset) + word_count * sizeof(uint64_t));
+		return {true, original_size - buf_.GetSize()};
 	}
 
 	idx_t GetOwnedBitmapSize() const {
@@ -596,7 +566,6 @@ private:
 	static constexpr idx_t DENSE_BATCH_SIZE = 64;
 	static constexpr idx_t LOSSY_COMPRESSION_MIN_BYTES = 16ULL * 1024;
 	static constexpr idx_t PREFLIGHT_WORDS_PER_BLOCK = 256;
-	static constexpr idx_t MIN_COMPRESSION_HEADROOM = 2ULL << 20;
 	static constexpr idx_t FPR_DENOMINATOR = 1000;
 	static constexpr idx_t COVERAGE_GROWTH_SHIFT = 4;
 	static constexpr idx_t WORD_SHIFT = 6;
@@ -700,8 +669,8 @@ public:
 		return bitmap.GetBuildStateSize();
 	}
 
-	idx_t Compress(ClientContext &context, idx_t scratch_budget) override {
-		return IsPublished() ? 0 : bitmap.Compress(context, scratch_budget);
+	CompressionResult Compress(ClientContext &context) override {
+		return IsPublished() ? CompressionResult() : bitmap.Compress(context);
 	}
 
 	idx_t GetOwnedBitmapSize() const override {
@@ -792,8 +761,8 @@ public:
 		return bitmap.GetBuildStateSize();
 	}
 
-	idx_t Compress(ClientContext &context, idx_t scratch_budget) override {
-		return IsPublished() ? 0 : bitmap.Compress(context, scratch_budget);
+	CompressionResult Compress(ClientContext &context) override {
+		return IsPublished() ? CompressionResult() : bitmap.Compress(context);
 	}
 
 	idx_t GetOwnedBitmapSize() const override {

@@ -14,6 +14,8 @@
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/storage/buffer/buffer_handle.hpp"
+#include "duckdb/storage/buffer/buffer_pool.hpp"
+#include "duckdb/storage/buffer/buffer_pool_reservation.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -36,7 +38,7 @@ TEST_CASE("Perfect hash scan filters retain the numeric membership words", "[fil
 	REQUIRE_FALSE(owner.expired());
 	REQUIRE(filter->IsExact());
 	REQUIRE(filter->GetOwnedBitmapSize() == 0);
-	REQUIRE(filter->Compress(*con.context, 1024) == 0);
+	REQUIRE_FALSE(filter->Compress(*con.context).folded);
 	REQUIRE(filter->LookupRange(Value::INTEGER(-64), Value::INTEGER(0)) == FilterPropagateResult::FILTER_ALWAYS_TRUE);
 	REQUIRE(filter->LookupRange(Value::INTEGER(1), Value::INTEGER(1)) == FilterPropagateResult::FILTER_ALWAYS_FALSE);
 	filter.reset();
@@ -78,9 +80,9 @@ TEST_CASE("Prefix range bitmap folding preserves aligned runs across word bounda
 	}
 
 	const auto original_size = filter->GetOwnedBitmapSize();
-	const auto released = filter->Compress(context, original_size);
-	REQUIRE((released > 0) == (domain > 64));
-	REQUIRE(filter->GetOwnedBitmapSize() == original_size - released);
+	const auto compression = filter->Compress(context);
+	REQUIRE(compression.folded == (domain > 64));
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size - compression.released);
 	REQUIRE(filter->IsExact());
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value(LogicalType::BIGINT)));
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(MIN_KEY - 1)));
@@ -125,10 +127,10 @@ TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted 
           "[filter][prefix_range]") {
 	DuckDB db(nullptr);
 	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET enable_block_allocator=true;"));
 	auto &context = *con.context;
 	auto filter = CreateLossyFoldFixture(context);
 	const auto original_size = filter->GetOwnedBitmapSize();
-	REQUIRE(filter->Compress(context, 0) == 0);
 
 	auto &manager = BufferManager::GetBufferManager(context);
 	const auto spill_marker = TestCreatePath("prefix_range_spill_marker");
@@ -145,17 +147,15 @@ TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted 
 	const auto previous_limit = manager.GetMaxMemory();
 	manager.SetMemoryLimit(manager.GetUsedMemory());
 	const auto used = manager.GetUsedMemory();
-	const auto released_under_pressure = filter->Compress(context, original_size);
-	REQUIRE(manager.GetUsedMemory() == used);
+	const auto compression = filter->Compress(context);
+	REQUIRE(compression.folded);
+	REQUIRE(manager.GetUsedMemory() == used - compression.released);
 	REQUIRE_FALSE(spill_block->GetMemory().IsUnloaded());
 	manager.SetMemoryLimit(previous_limit);
-	REQUIRE(released_under_pressure == 0);
-	REQUIRE(filter->GetOwnedBitmapSize() == original_size);
-	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(1)));
-	REQUIRE(filter->IsExact());
-
-	REQUIRE(filter->Compress(context, original_size) > 0);
-	REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize((LOSSY_FOLD_DOMAIN_SIZE - 1) >> 8));
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size - compression.released);
+#if INTPTR_MAX == INT64_MAX && (defined(__linux__) || defined(__APPLE__))
+	REQUIRE(filter->GetOwnedBitmapSize() <= original_size / 2);
+#endif
 	REQUIRE_FALSE(filter->IsExact());
 	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(1)));
 	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(255)));
@@ -163,6 +163,29 @@ TEST_CASE("Prefix range bitmap folding avoids spill and keeps the last accepted 
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 258)));
 	REQUIRE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE - 1)));
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::BIGINT(LOSSY_FOLD_DOMAIN_SIZE)));
+}
+
+TEST_CASE("Prefix range bitmap folding preserves buffered memory charges under pressure", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	REQUIRE_NO_FAIL(con.Query("SET threads=1; SET async_threads=0; SET temp_directory='';"));
+	auto filter = CreateLossyFoldFixture(context);
+	auto &manager = BufferManager::GetBufferManager(context);
+	constexpr idx_t LIMIT = 64ULL << 20;
+	constexpr idx_t REQUIRED_SIZE = 8ULL << 10;
+	manager.SetMemoryLimit(LIMIT);
+	auto &pool = manager.GetBufferPool();
+	TempBufferPoolReservation pressure(MemoryTag::EXTENSION, pool, LIMIT - pool.GetUsedMemory() - REQUIRED_SIZE);
+	const auto visible = pool.GetUsedMemory();
+	// This charge is deliberately visible only to a flushing read of the per-CPU counters.
+	TempBufferPoolReservation cached(MemoryTag::EXTENSION, pool, 2 * REQUIRED_SIZE);
+	REQUIRE(pool.GetUsedMemory(false) == visible);
+
+	const auto compression = filter->Compress(context);
+	REQUIRE(pool.GetUsedMemory(false) == visible - compression.released);
+	REQUIRE(compression.folded);
+	REQUIRE_NOTHROW(manager.GetBufferAllocator().Allocate(REQUIRED_SIZE));
 }
 
 struct PrefixRangeScratchHook : PrivateAllocatorData {
@@ -193,7 +216,7 @@ TEST_CASE("Prefix range bitmap folding leaves room for concurrent required block
 	const auto original_size = filter->GetOwnedBitmapSize();
 	auto &manager = BufferManager::GetBufferManager(*con.context);
 	const auto previous_limit = manager.GetMaxMemory();
-	constexpr idx_t REQUIRED_BLOCKS = 5;
+	constexpr idx_t REQUIRED_BLOCKS = 16;
 	const auto required_size = REQUIRED_BLOCKS * manager.GetBlockAllocSize();
 	manager.SetMemoryLimit(manager.GetUsedMemory() + required_size);
 	REQUIRE(manager.GetMaxMemory() - manager.GetUsedMemory() == required_size);
@@ -213,17 +236,15 @@ TEST_CASE("Prefix range bitmap folding leaves room for concurrent required block
 	// If scratch is admitted, hold its charge until the other connection has tried to allocate its blocks.
 	hook.scratch_size = PrefixRangeFilter::ExactBitmapSize((LOSSY_FOLD_DOMAIN_SIZE - 1) >> 1);
 	hook.on_scratch = allocate_required_blocks;
-	const auto released_under_pressure = filter->Compress(*con.context, original_size);
+	const auto compression = filter->Compress(*con.context);
 	hook.on_scratch = nullptr;
 	if (!required_blocks.valid()) {
 		allocate_required_blocks();
 	}
 	REQUIRE_NOTHROW(required_blocks.get());
-	REQUIRE(released_under_pressure == 0);
-	REQUIRE(filter->GetOwnedBitmapSize() == original_size);
-
+	REQUIRE(compression.folded);
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size - compression.released);
 	manager.SetMemoryLimit(previous_limit);
-	REQUIRE(filter->Compress(*con.context, original_size) > 0);
 }
 
 TEST_CASE("Prefix range preflight bounds complete pairs and clips the tail", "[filter][prefix_range]") {
@@ -249,12 +270,9 @@ TEST_CASE("Prefix range preflight bounds complete pairs and clips the tail", "[f
 	filter->InsertKeys(build_keys, *build);
 	filter->MergeBuildState(std::move(build));
 	const auto original_size = filter->GetOwnedBitmapSize();
-	const auto released = filter->Compress(context, original_size);
-	REQUIRE((released > 0) == accepted);
-	if (accepted) {
-		// The two complete pairs consume the growth budget. The tail adds no coverage.
-		REQUIRE(filter->GetOwnedBitmapSize() == PrefixRangeFilter::ExactBitmapSize(LAST_BUCKET >> 1));
-	}
+	const auto compression = filter->Compress(context);
+	REQUIRE(compression.folded == accepted);
+	REQUIRE(filter->GetOwnedBitmapSize() == original_size - compression.released);
 
 	constexpr idx_t PROBE_COUNT = 8;
 	Vector probes(LogicalType::BIGINT, PROBE_COUNT);
@@ -304,8 +322,7 @@ TEST_CASE("Prefix range bitmap folding handles an initially shifted unsigned dom
 	auto build = filter->InitializeBuildState(context);
 	filter->InsertKeys(keys, *build);
 	filter->MergeBuildState(std::move(build));
-	const auto original_size = filter->GetOwnedBitmapSize();
-	REQUIRE(filter->Compress(context, original_size) == 512);
+	REQUIRE(filter->Compress(context).folded);
 	REQUIRE_FALSE(filter->IsExact());
 	REQUIRE(PrefixRangeContains(*filter, Value::UBIGINT(WIDTH + 1)));
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value::UBIGINT(2 * WIDTH)));
@@ -332,8 +349,7 @@ TEST_CASE("Prefix range bitmap folding retains string prefix semantics", "[filte
 	auto build = filter->InitializeBuildState(context);
 	filter->InsertKeys(keys, *build);
 	filter->MergeBuildState(std::move(build));
-	const auto original_size = filter->GetOwnedBitmapSize();
-	REQUIRE(filter->Compress(context, original_size) > 0);
+	REQUIRE(filter->Compress(context).folded);
 	REQUIRE_FALSE(filter->IsExact());
 	REQUIRE(PrefixRangeContains(*filter, Value("aaa!-suffix")));
 	REQUIRE_FALSE(PrefixRangeContains(*filter, Value("aaax")));

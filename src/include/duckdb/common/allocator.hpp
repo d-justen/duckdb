@@ -202,14 +202,17 @@ public:
 	bool IsSet() const {
 		return pointer;
 	}
+	//! Release full pages after the retained prefix without moving it.
+	DUCKDB_API void ReleaseTail(idx_t retained_size);
 	DUCKDB_API void Reset();
 
 private:
-	HugeAllocation(BufferAllocator &allocator, data_ptr_t pointer, idx_t allocated_size);
+	HugeAllocation(BufferAllocator &allocator, data_ptr_t pointer, idx_t allocated_size, idx_t mapped_size = 0);
 
 	optional_ptr<BufferAllocator> allocator;
 	data_ptr_t pointer;
 	idx_t allocated_size;
+	idx_t mapped_size = 0;
 };
 
 //! The BufferAllocator is a wrapper around the global allocator class that sends any allocations made through the
@@ -224,8 +227,8 @@ class BufferAllocator : public Allocator {
 public:
 	//! Allocate with a huge-page hint, retaining the matching release path.
 	DUCKDB_API HugeAllocation AllocateHuge(idx_t size);
-	//! Return an empty allocation if the buffer pool cannot admit it with headroom and without eviction.
-	DUCKDB_API HugeAllocation TryAllocateHuge(idx_t size, idx_t headroom);
+	//! Prefer backing that can release pages without moving the allocation.
+	DUCKDB_API HugeAllocation AllocateShrinkable(idx_t size);
 	DUCKDB_API static BufferAllocator &Get(ClientContext &context);
 	DUCKDB_API static BufferAllocator &Get(Context &context);
 	DUCKDB_API static BufferAllocator &Get(DatabaseInstance &db);
@@ -233,7 +236,7 @@ public:
 
 private:
 	explicit BufferAllocator(StandardBufferManager &manager);
-	HugeAllocation AllocateHuge(idx_t size, optional_idx headroom);
+	HugeAllocation AllocateHuge(idx_t size, bool shrinkable);
 };
 
 } // namespace duckdb

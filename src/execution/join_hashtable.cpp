@@ -1470,7 +1470,7 @@ idx_t JoinHashTable::GetRetainedPrefixRangeSize() const {
 	return size;
 }
 
-idx_t JoinHashTable::CompressScanPrefixRangeFilter(idx_t key_idx, idx_t scratch_budget) {
+idx_t JoinHashTable::CompressScanPrefixRangeFilter(idx_t key_idx) {
 	if (join_type == JoinType::ANTI || (key_idx == 0 && membership_lookup == MembershipLookup::ENABLED)) {
 		return 0;
 	}
@@ -1478,8 +1478,8 @@ idx_t JoinHashTable::CompressScanPrefixRangeFilter(idx_t key_idx, idx_t scratch_
 	if (!filter) {
 		return 0;
 	}
-	const auto released = filter->Compress(context, scratch_budget);
-	if (released == 0) {
+	const auto result = filter->Compress(context);
+	if (!result.folded) {
 		return 0;
 	}
 	if (key_idx == 0 && !filter->IsExact()) {
@@ -1488,9 +1488,9 @@ idx_t JoinHashTable::CompressScanPrefixRangeFilter(idx_t key_idx, idx_t scratch_
 	const auto retained = filter->GetOwnedBitmapSize();
 	DUCKDB_LOG(context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "CompressPrefixRangeFilter",
 	           {{"key_idx", to_string(key_idx)},
-	            {"original_bytes", to_string(retained + released)},
+	            {"original_bytes", to_string(retained + result.released)},
 	            {"retained_bytes", to_string(retained)}});
-	return released;
+	return result.released;
 }
 
 void JoinHashTable::SetBuildBloomFilter(idx_t key_idx) {

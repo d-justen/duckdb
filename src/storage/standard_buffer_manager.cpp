@@ -45,7 +45,6 @@ struct BufferAllocatorData : PrivateAllocatorData {
 	StandardBufferManager &manager;
 
 	TempBufferPoolReservation Reserve(idx_t size);
-	TempBufferPoolReservation TryReserve(idx_t size, idx_t headroom);
 	void Release(idx_t size);
 	data_ptr_t Allocate(idx_t size);
 	void Free(data_ptr_t pointer, idx_t size);
@@ -827,16 +826,6 @@ TempBufferPoolReservation BufferAllocatorData::Reserve(idx_t size) {
 	                                  "failed to allocate data");
 }
 
-TempBufferPoolReservation BufferAllocatorData::TryReserve(idx_t size, idx_t headroom) {
-	auto &pool = manager.GetBufferPool();
-	TempBufferPoolReservation reservation(MemoryTag::ALLOCATOR, pool, 0);
-	if (pool.TryReserveMemory(MemoryTag::ALLOCATOR, size, headroom)) {
-		// Adopt the existing charge so allocation failure rolls it back.
-		reservation.size = size;
-	}
-	return reservation;
-}
-
 void BufferAllocatorData::Release(idx_t size) {
 	BufferPoolReservation r(MemoryTag::ALLOCATOR, manager.GetBufferPool());
 	r.size = size;
@@ -885,27 +874,34 @@ BufferAllocator::BufferAllocator(StandardBufferManager &manager)
 }
 
 HugeAllocation BufferAllocator::AllocateHuge(idx_t size) {
-	return AllocateHuge(size, optional_idx());
+	return AllocateHuge(size, false);
 }
 
-HugeAllocation BufferAllocator::TryAllocateHuge(idx_t size, idx_t headroom) {
-	return AllocateHuge(size, headroom);
+HugeAllocation BufferAllocator::AllocateShrinkable(idx_t size) {
+	return AllocateHuge(size, true);
 }
 
-HugeAllocation BufferAllocator::AllocateHuge(idx_t size, optional_idx headroom) {
+HugeAllocation BufferAllocator::AllocateHuge(idx_t size, bool shrinkable) {
 	D_ASSERT(size > 0);
 	auto &data = GetPrivateData()->Cast<BufferAllocatorData>();
-	auto reservation = headroom.IsValid() ? data.TryReserve(size, headroom.GetIndex()) : data.Reserve(size);
-	if (reservation.size == 0) {
-		return {};
+	auto reservation = data.Reserve(size);
+	auto &block_allocator = BlockAllocator::Get(data.manager.GetDatabase());
+	if (shrinkable && block_allocator.IsEnabled()) {
+		const auto mapped_size = BlockAllocator::RoundToPageSize(size);
+		if (mapped_size > BlockAllocator::RoundToPageSize(1)) {
+			if (auto pointer = BlockAllocator::AllocateShrinkableData(mapped_size)) {
+				reservation.size = 0;
+				return HugeAllocation(*this, pointer, size, mapped_size);
+			}
+		}
 	}
-	auto pointer = BlockAllocator::Get(data.manager.GetDatabase()).AllocateHugeData(size);
+	auto pointer = block_allocator.AllocateHugeData(size);
 	reservation.size = 0;
 	return HugeAllocation(*this, pointer, size);
 }
 
 optional_idx HugeAllocation::GetAllocationShard() const {
-	if (!pointer) {
+	if (!pointer || mapped_size != 0) {
 		return optional_idx();
 	}
 	const auto &data = allocator.get_mutable()->GetPrivateData()->Cast<BufferAllocatorData>();
@@ -915,8 +911,8 @@ optional_idx HugeAllocation::GetAllocationShard() const {
 HugeAllocation::HugeAllocation() : allocator(nullptr), pointer(nullptr), allocated_size(0) {
 }
 
-HugeAllocation::HugeAllocation(BufferAllocator &allocator, data_ptr_t pointer, idx_t allocated_size)
-    : allocator(allocator), pointer(pointer), allocated_size(allocated_size) {
+HugeAllocation::HugeAllocation(BufferAllocator &allocator, data_ptr_t pointer, idx_t allocated_size, idx_t mapped_size)
+    : allocator(allocator), pointer(pointer), allocated_size(allocated_size), mapped_size(mapped_size) {
 	D_ASSERT(pointer);
 }
 
@@ -928,13 +924,32 @@ HugeAllocation::HugeAllocation(HugeAllocation &&other) noexcept
     : allocator(other.allocator), pointer(nullptr), allocated_size(0) {
 	std::swap(pointer, other.pointer);
 	std::swap(allocated_size, other.allocated_size);
+	std::swap(mapped_size, other.mapped_size);
 }
 
 HugeAllocation &HugeAllocation::operator=(HugeAllocation &&other) noexcept {
 	std::swap(allocator, other.allocator);
 	std::swap(pointer, other.pointer);
 	std::swap(allocated_size, other.allocated_size);
+	std::swap(mapped_size, other.mapped_size);
 	return *this;
+}
+
+void HugeAllocation::ReleaseTail(idx_t retained_size) {
+	D_ASSERT(retained_size > 0 && retained_size <= allocated_size);
+	if (!mapped_size) {
+		return;
+	}
+	const auto retained = BlockAllocator::RoundToPageSize(retained_size);
+	if (retained == 0 || retained >= mapped_size ||
+	    !BlockAllocator::ReleaseShrinkableTail(pointer + retained, mapped_size - retained)) {
+		return;
+	}
+	// The initial charge used the requested size, as for ordinary allocations.
+	// Credit only bytes covered by the released pages and the original charge.
+	allocator->GetPrivateData()->Cast<BufferAllocatorData>().Release(allocated_size - retained);
+	allocated_size = retained;
+	mapped_size = retained;
 }
 
 void HugeAllocation::Reset() {
@@ -942,9 +957,16 @@ void HugeAllocation::Reset() {
 		return;
 	}
 	D_ASSERT(allocator);
-	allocator->GetPrivateData()->Cast<BufferAllocatorData>().Free(pointer, allocated_size);
+	auto &data = allocator->GetPrivateData()->Cast<BufferAllocatorData>();
+	if (mapped_size) {
+		BlockAllocator::FreeShrinkableData(pointer, mapped_size);
+		data.Release(allocated_size);
+	} else {
+		data.Free(pointer, allocated_size);
+	}
 	pointer = nullptr;
 	allocated_size = 0;
+	mapped_size = 0;
 }
 
 BufferAllocator &BufferAllocator::Get(ClientContext &context) {

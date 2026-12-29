@@ -77,6 +77,7 @@ class BlockAllocator {
 	friend class BlockAllocatorFlushTask;
 	friend class BlockAllocatorTestHelper;
 	friend class BufferAllocator;
+	friend class HugeAllocation;
 	friend class DatabaseInstance;
 	friend class TaskScheduler;
 	friend class BlockAllocatorQueryActivity;
@@ -139,6 +140,10 @@ private:
 
 	//! Allocate ordinary backing and advise huge pages where supported.
 	data_ptr_t AllocateHugeData(idx_t size) const;
+	static idx_t RoundToPageSize(idx_t size);
+	static data_ptr_t AllocateShrinkableData(idx_t size);
+	static bool ReleaseShrinkableTail(data_ptr_t pointer, idx_t size);
+	static void FreeShrinkableData(data_ptr_t pointer, idx_t size);
 	data_ptr_t AllocateFallbackData(idx_t size) const;
 	void FreeFallbackData(data_ptr_t pointer, idx_t size) const;
 

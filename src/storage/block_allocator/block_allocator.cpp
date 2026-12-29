@@ -15,7 +15,6 @@
 #if defined(__linux__) && INTPTR_MAX == INT64_MAX
 #include <cinttypes>
 #include <cstdio>
-#include <unistd.h>
 #endif
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -28,6 +27,7 @@
 #include "duckdb/common/windows.hpp"
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #ifdef __MVS__
 #include <zos-tls.h>
@@ -1442,6 +1442,53 @@ data_ptr_t BlockAllocator::AllocateHugeData(const idx_t size) const {
 	auto pointer = AllocateData(size);
 	AdviseHugePages(pointer, size);
 	return pointer;
+}
+
+idx_t BlockAllocator::RoundToPageSize(idx_t size) {
+#if INTPTR_MAX == INT64_MAX && !defined(__MVS__) && !defined(__EMSCRIPTEN__)
+#ifdef _WIN32
+	static const idx_t page_size = [] {
+		SYSTEM_INFO info;
+		GetSystemInfo(&info);
+		return idx_t(info.dwPageSize);
+	}();
+#else
+	static const idx_t page_size = [] {
+		const auto size = sysconf(_SC_PAGESIZE);
+		return size > 0 ? static_cast<idx_t>(size) : idx_t(0);
+	}();
+#endif
+	if (page_size && size <= NumericLimits<idx_t>::Maximum() - (page_size - 1)) {
+		return AlignValue(size, page_size);
+	}
+#endif
+	return 0;
+}
+
+data_ptr_t BlockAllocator::AllocateShrinkableData(idx_t size) {
+	auto pointer = AllocateVirtualMemory(size);
+#ifdef _WIN32
+	if (pointer && !VirtualAlloc(pointer, size, MEM_COMMIT, PAGE_READWRITE)) {
+		FreeVirtualMemory(pointer, size);
+		return nullptr;
+	}
+#endif
+	if (pointer) {
+		AdviseHugePages(pointer, size);
+	}
+	return pointer;
+}
+
+bool BlockAllocator::ReleaseShrinkableTail(data_ptr_t pointer, idx_t size) {
+#ifdef _WIN32
+	return VirtualFree(pointer, size, MEM_DECOMMIT) != 0;
+#else
+	return munmap(pointer, size) == 0;
+#endif
+}
+
+void BlockAllocator::FreeShrinkableData(data_ptr_t pointer, idx_t size) {
+	FreeVirtualMemory(pointer, size);
 }
 
 bool BlockAllocator::SupportsFlush() const {

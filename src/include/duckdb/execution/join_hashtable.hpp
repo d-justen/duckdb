@@ -850,7 +850,7 @@ public:
 	idx_t GetPrefixRangeBuildStateSize() const;
 	void MergePrefixRangeBuildState(PrefixRangeBuildStates &states);
 	idx_t GetRetainedPrefixRangeSize() const;
-	idx_t CompressScanPrefixRangeFilter(idx_t key_idx, idx_t scratch_budget);
+	idx_t CompressScanPrefixRangeFilter(idx_t key_idx);
 
 	void MergePerfectHashBounds(const vector<reference<JoinHashTable>> &local_hts);
 	enum class LookupSizing { SELECTED, HASH_ONLY };

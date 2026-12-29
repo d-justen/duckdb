@@ -1113,9 +1113,6 @@ idx_t JoinFilterPushdownInfo::CompressPrefixRangeFilters(ClientContext &context,
 	    ht.join_type == JoinType::ANTI || Settings::Get<DebugDisablePrefixRangeFilterCompressionSetting>(context)) {
 		return 0;
 	}
-	const auto budget = GetMemoryBudget(context);
-	const auto retained = ht.GetRetainedPrefixRangeSize() + ht.GetScanBloomAllocationSize();
-	auto scratch_budget = budget - MinValue(budget, retained);
 	vector<bool> considered(ht.equality_predicate_columns.size(), false);
 	idx_t released = 0;
 	for (const auto &target : filter_state->deferred_column_filters) {
@@ -1123,10 +1120,7 @@ idx_t JoinFilterPushdownInfo::CompressPrefixRangeFilters(ClientContext &context,
 			continue;
 		}
 		considered[target.key_idx] = true;
-		const auto saved =
-		    ht.CompressScanPrefixRangeFilter(target.key_idx, MinValue(scratch_budget, MAX_PREFIX_RANGE_BUILD_MEMORY));
-		released += saved;
-		scratch_budget += saved;
+		released += ht.CompressScanPrefixRangeFilter(target.key_idx);
 	}
 	return released;
 }
